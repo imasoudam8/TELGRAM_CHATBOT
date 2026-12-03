@@ -513,12 +513,60 @@ async def test_reporting_uniqueness_window_threshold_escalation_and_admin_review
 
         # 6. Admin /admin review & RBAC workflow
         admin_svc = AdminService(db, settings)
+        # MODERATOR & SUPER_ADMIN can read escalation queue/detail and active_escalation_id
+        assert (await admin_svc.list_escalations(mod_tg)).total_count >= 1
+        assert (await admin_svc.list_escalations(super_tg)).total_count >= 1
+        assert (await admin_svc.get_escalation_detail(mod_tg, esc_updated.id)).id == esc_updated.id
+        assert (
+            await admin_svc.get_escalation_detail(super_tg, esc_updated.id)
+        ).id == esc_updated.id
+        assert (
+            await admin_svc.lookup_user_by_public_id(mod_tg, target.public_id)
+        ).active_escalation_id == esc_updated.id
+
+        # SUPPORT is denied escalation read/write and active_escalation_id exposure
+        with pytest.raises(AdminPermissionError):
+            await admin_svc.list_escalations(support_tg)
+        with pytest.raises(AdminPermissionError):
+            await admin_svc.get_escalation_detail(support_tg, esc_updated.id)
         with pytest.raises(AdminPermissionError):
             await admin_svc.update_escalation_status(
                 support_tg,
                 esc_updated.id,
                 new_status="UNDER_REVIEW",
             )
+        assert (
+            await admin_svc.lookup_user_by_public_id(support_tg, target.public_id)
+        ).active_escalation_id is None
+
+        # Existing SUPPORT report capabilities remain intact
+        assert (await admin_svc.list_reports(support_tg)).total_count >= 5
+        assert (
+            await admin_svc.get_report_detail(support_tg, esc_updated.trigger_report_id)
+        ).id == esc_updated.trigger_report_id
+
+        # SUPPORT /admin menu hides escalation queue; forged escalation callbacks fail cleanly
+        await harness.send_command(support_tg, "/admin")
+        support_admin_call = harness.text_calls_for(support_tg)[-1]
+        support_menu_cbs = [
+            btn.callback_data
+            for row in support_admin_call.reply_markup.inline_keyboard
+            for btn in row
+        ]
+        assert not any(cb and cb.startswith(CB_ADM_ESC_QUEUE_PREFIX) for cb in support_menu_cbs)
+
+        for forged_cb in (
+            f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+            f"{CB_ADM_ESC_OPEN_PREFIX}{esc_updated.id}",
+            f"{CB_ADM_ESC_CLAIM_PREFIX}{esc_updated.id}",
+            f"{CB_ADM_ESC_RESOLVE_PREFIX}{esc_updated.id}",
+        ):
+            await harness.press_button(
+                support_tg,
+                callback_data=forged_cb,
+                allow_missing_from_history=True,
+            )
+            assert "مجاز" in harness.latest_text_for(support_tg)
 
         await harness.send_command(mod_tg, "/admin")
         await harness.press_button(mod_tg, callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0")

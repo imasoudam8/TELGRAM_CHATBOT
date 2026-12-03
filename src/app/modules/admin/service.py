@@ -106,7 +106,7 @@ class AdminService:
 
         utc_now = now_utc()
         async with self._db_manager.session() as session:
-            await require_admin_actor_in_session(
+            actor = await require_admin_actor_in_session(
                 session,
                 allowed_roles=USER_INSPECT_ROLES,
                 actor_telegram_id=actor_telegram_id,
@@ -164,14 +164,16 @@ class AdminService:
                     )
                 ).scalar_one()
             )
-            active_escalation_id = (
-                await session.execute(
-                    select(ModerationEscalation.id).where(
-                        ModerationEscalation.reported_user_id == target.id,
-                        ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
+            active_escalation_id: int | None = None
+            if actor.role in MODERATOR_CONTROL_ROLES:
+                active_escalation_id = (
+                    await session.execute(
+                        select(ModerationEscalation.id).where(
+                            ModerationEscalation.reported_user_id == target.id,
+                            ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
+                        )
                     )
-                )
-            ).scalar_one_or_none()
+                ).scalar_one_or_none()
             recent_actions_rows = (
                 (
                     await session.execute(
@@ -1697,7 +1699,7 @@ class AdminService:
         async with self._db_manager.session() as session:
             await require_admin_actor_in_session(
                 session,
-                allowed_roles=REPORT_VIEW_ROLES,
+                allowed_roles=MODERATOR_CONTROL_ROLES,
                 actor_telegram_id=actor_telegram_id,
             )
 
@@ -1776,7 +1778,7 @@ class AdminService:
         async with self._db_manager.session() as session:
             await require_admin_actor_in_session(
                 session,
-                allowed_roles=REPORT_VIEW_ROLES,
+                allowed_roles=MODERATOR_CONTROL_ROLES,
                 actor_telegram_id=actor_telegram_id,
             )
             return await self._build_escalation_detail_in_session(

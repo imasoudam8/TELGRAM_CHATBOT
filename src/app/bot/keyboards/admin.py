@@ -80,21 +80,23 @@ def get_admin_main_menu_keyboard(role: str) -> InlineKeyboardMarkup:
                 callback_data=CB_ADM_USER_LOOKUP,
             ),
         ],
-        [
-            InlineKeyboardButton(
-                text="⚠️ پرونده‌های تشدیدشده (۵+ گزارش)",
-                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
-            )
-        ],
     ]
 
     if role in MODERATOR_CONTROL_ROLES:
-        rows.append(
+        rows.extend(
             [
-                InlineKeyboardButton(
-                    text="🚫 مسدودسازی / رفع مسدودیت بین دو کاربر",
-                    callback_data=CB_ADM_PAIR_MENU,
-                )
+                [
+                    InlineKeyboardButton(
+                        text="⚠️ پرونده‌های تشدیدشده (۵+ گزارش)",
+                        callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🚫 مسدودسازی / رفع مسدودیت بین دو کاربر",
+                        callback_data=CB_ADM_PAIR_MENU,
+                    )
+                ],
             ]
         )
 
@@ -336,7 +338,7 @@ def get_user_inspection_keyboard(detail: AdminUserDetailDTO, role: str) -> Inlin
             ]
         )
 
-    if detail.active_escalation_id is not None:
+    if role in MODERATOR_CONTROL_ROLES and detail.active_escalation_id is not None:
         rows.append(
             [
                 InlineKeyboardButton(

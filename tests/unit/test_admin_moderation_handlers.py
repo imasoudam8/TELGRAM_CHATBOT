@@ -20,6 +20,11 @@ from src.app.bot.handlers.admin import (
     format_report_detail,
     handle_admin_command,
     handle_admin_config_confirm_callback,
+    handle_admin_escalation_claim_callback,
+    handle_admin_escalation_notes_input,
+    handle_admin_escalation_open_callback,
+    handle_admin_escalation_queue_callback,
+    handle_admin_escalation_resolve_start_callback,
     handle_admin_home_callback,
     handle_admin_wallet_confirm_callback,
 )
@@ -33,6 +38,10 @@ from src.app.bot.handlers.moderation import (
 from src.app.bot.keyboards.admin import (
     CB_ADM_CFG_CONFIRM_PREFIX,
     CB_ADM_CFG_LIST,
+    CB_ADM_ESC_CLAIM_PREFIX,
+    CB_ADM_ESC_OPEN_PREFIX,
+    CB_ADM_ESC_QUEUE_PREFIX,
+    CB_ADM_ESC_RESOLVE_PREFIX,
     CB_ADM_HOME,
     CB_ADM_PAIR_MENU,
     CB_ADM_ROLES,
@@ -54,11 +63,13 @@ from src.app.modules.admin.rbac import ROLE_MODERATOR, ROLE_SUPER_ADMIN, ROLE_SU
 from src.app.modules.admin.schemas import (
     AdminAuditLogDTO,
     AdminAuditLogPageDTO,
+    AdminPermissionError,
     AdminUserDetailDTO,
     ReportDetailDTO,
 )
+from src.app.modules.admin.service import AdminService
 from src.app.modules.chat.models import ActiveChatParticipant, ChatSession
-from src.app.modules.moderation.models import Report
+from src.app.modules.moderation.models import ModerationEscalation, Report
 from src.app.modules.profiles.service import ProfileData, ProfileService
 from src.app.modules.users.service import UserService
 from src.app.modules.wallet.schemas import (
@@ -147,15 +158,18 @@ def test_role_filtered_keyboards_and_64_byte_callback_limit() -> None:
     assert CB_ADM_WALLET_MENU not in support_cbs
     assert CB_ADM_CFG_LIST not in support_cbs
     assert CB_ADM_ROLES not in support_cbs
+    assert not any(cb and cb.startswith(CB_ADM_ESC_QUEUE_PREFIX) for cb in support_cbs)
 
     mod_kb = get_admin_main_menu_keyboard(ROLE_MODERATOR)
     mod_cbs = [btn.callback_data for row in mod_kb.inline_keyboard for btn in row]
     assert CB_ADM_PAIR_MENU in mod_cbs
+    assert f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0" in mod_cbs
     assert CB_ADM_WALLET_MENU not in mod_cbs
     assert CB_ADM_CFG_LIST not in mod_cbs
 
     super_kb = get_admin_main_menu_keyboard(ROLE_SUPER_ADMIN)
     super_cbs = [btn.callback_data for row in super_kb.inline_keyboard for btn in row]
+    assert f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0" in super_cbs
     assert CB_ADM_WALLET_MENU in super_cbs
     assert CB_ADM_CFG_LIST in super_cbs
     assert CB_ADM_ROLES in super_cbs
@@ -185,7 +199,22 @@ def test_role_filtered_keyboards_and_64_byte_callback_limit() -> None:
         reports_against_count=1,
         reports_submitted_count=0,
         recent_actions=(),
+        distinct_reporters_30d=5,
+        active_escalation_id=42,
     )
+    support_inspect_cbs = [
+        btn.callback_data
+        for row in get_user_inspection_keyboard(sample_user, ROLE_SUPPORT).inline_keyboard
+        for btn in row
+    ]
+    assert not any(cb and cb.startswith(CB_ADM_ESC_OPEN_PREFIX) for cb in support_inspect_cbs)
+    mod_inspect_cbs = [
+        btn.callback_data
+        for row in get_user_inspection_keyboard(sample_user, ROLE_MODERATOR).inline_keyboard
+        for btn in row
+    ]
+    assert f"{CB_ADM_ESC_OPEN_PREFIX}42" in mod_inspect_cbs
+
     sample_report = ReportDetailDTO(
         id=999999,
         category="HARASSMENT",
@@ -531,3 +560,142 @@ async def test_active_chat_report_flow_does_not_relay_report_text_to_partner(
         rep = (await session.execute(select(Report))).scalar_one()
         assert rep.reported_user_id == u2.id
         assert rep.description == "این کاربر پیام تهدیدآمیز فرستاد"
+
+
+@pytest.mark.asyncio
+async def test_support_role_denied_moderation_escalation_handlers_and_service(
+    sqlite_engine: AsyncEngine,
+    test_settings: Settings,
+) -> None:
+    """Verify SUPPORT is blocked from escalation read/write while reports and warnings work."""
+    db = SQLiteDBWrapper(sqlite_engine)
+    u_svc = UserService(db)  # type: ignore[arg-type]
+    super_u, _ = await u_svc.register_adult_user(840001, test_settings.business_timezone)
+    mod_u, _ = await u_svc.register_adult_user(840002, test_settings.business_timezone)
+    sup_u, _ = await u_svc.register_adult_user(840003, test_settings.business_timezone)
+    reporter_u, _ = await u_svc.register_adult_user(840004, test_settings.business_timezone)
+    target_u, _ = await u_svc.register_adult_user(840005, test_settings.business_timezone)
+
+    now = datetime.now(UTC)
+    async with db.session() as session:
+        session.add_all(
+            [
+                AdminUser(user_id=super_u.id, role=ROLE_SUPER_ADMIN, is_active=True),
+                AdminUser(user_id=mod_u.id, role=ROLE_MODERATOR, is_active=True),
+                AdminUser(user_id=sup_u.id, role=ROLE_SUPPORT, is_active=True),
+            ]
+        )
+        rep = Report(
+            reporter_id=reporter_u.id,
+            reported_user_id=target_u.id,
+            category="SPAM",
+            status="PENDING",
+            description="spam report",
+        )
+        session.add(rep)
+        await session.flush()
+        esc = ModerationEscalation(
+            reported_user_id=target_u.id,
+            distinct_reporter_count=5,
+            window_days=30,
+            window_start_at=now,
+            window_end_at=now,
+            status="OPEN",
+            trigger_report_id=rep.id,
+        )
+        session.add(esc)
+        await session.flush()
+        rep_id = rep.id
+        esc_id = esc.id
+
+    adm_svc = AdminService(db, test_settings)  # type: ignore[arg-type]
+
+    # MODERATOR and SUPER_ADMIN can list/get escalations and see active_escalation_id
+    mod_page = await adm_svc.list_escalations(840002)
+    super_page = await adm_svc.list_escalations(840001)
+    assert mod_page.total_count == 1
+    assert super_page.total_count == 1
+    assert (await adm_svc.get_escalation_detail(840002, esc_id)).id == esc_id
+    assert (await adm_svc.get_escalation_detail(840001, esc_id)).id == esc_id
+    assert (
+        await adm_svc.lookup_user_by_public_id(840002, target_u.public_id)
+    ).active_escalation_id == esc_id
+    assert (
+        await adm_svc.lookup_user_by_public_id(840001, target_u.public_id)
+    ).active_escalation_id == esc_id
+
+    # SUPPORT cannot read escalation queue/detail or inspect active_escalation_id
+    with pytest.raises(AdminPermissionError):
+        await adm_svc.list_escalations(840003)
+    with pytest.raises(AdminPermissionError):
+        await adm_svc.get_escalation_detail(840003, esc_id)
+
+    sup_detail = await adm_svc.lookup_user_by_public_id(840003, target_u.public_id)
+    assert sup_detail.active_escalation_id is None
+    assert "پرونده تشدیدشده فعال" not in format_admin_user_detail(sup_detail, test_settings)
+
+    # Forged callbacks and FSM notes submission by SUPPORT are rejected cleanly
+    dp = Dispatcher(storage=MemoryStorage())
+    state = dp.fsm.get_context(bot=MagicMock(), chat_id=840003, user_id=840003)
+
+    cb_q = _make_callback(840003, f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0")
+    await handle_admin_escalation_queue_callback(
+        cb_q,
+        state,
+        db_manager=db,
+        settings=test_settings,  # type: ignore[arg-type]
+    )
+    assert cb_q.answer.call_args.kwargs.get("show_alert") is True
+    assert "مجاز" in cb_q.message.answer.call_args[0][0]
+
+    cb_op = _make_callback(840003, f"{CB_ADM_ESC_OPEN_PREFIX}{esc_id}")
+    await handle_admin_escalation_open_callback(
+        cb_op,
+        state,
+        db_manager=db,
+        settings=test_settings,  # type: ignore[arg-type]
+    )
+    assert cb_op.answer.call_args.kwargs.get("show_alert") is True
+    assert "مجاز" in cb_op.message.answer.call_args[0][0]
+
+    cb_cl = _make_callback(840003, f"{CB_ADM_ESC_CLAIM_PREFIX}{esc_id}")
+    await handle_admin_escalation_claim_callback(
+        cb_cl,
+        state,
+        db_manager=db,
+        settings=test_settings,  # type: ignore[arg-type]
+    )
+    assert cb_cl.answer.call_args.kwargs.get("show_alert") is True
+
+    cb_rv = _make_callback(840003, f"{CB_ADM_ESC_RESOLVE_PREFIX}{esc_id}")
+    await handle_admin_escalation_resolve_start_callback(
+        cb_rv,
+        state,
+        db_manager=db,
+        settings=test_settings,  # type: ignore[arg-type]
+    )
+    assert cb_rv.answer.call_args.kwargs.get("show_alert") is True
+
+    await state.set_state(AdminSG.waiting_for_escalation_notes)
+    await state.update_data(resolve_escalation_id=esc_id)
+    msg_notes = _make_message(840003, "forged resolution notes")
+    await handle_admin_escalation_notes_input(
+        msg_notes,
+        state,
+        db_manager=db,
+        settings=test_settings,  # type: ignore[arg-type]
+    )
+    assert await state.get_state() is None
+    assert "مجاز" in msg_notes.answer.call_args[0][0]
+
+    # Existing SUPPORT permissions for regular reports and WARNING remain intact
+    rep_page = await adm_svc.list_reports(840003)
+    assert rep_page.total_count == 1
+    assert (await adm_svc.get_report_detail(840003, rep_id)).id == rep_id
+    warn_outcome = await adm_svc.apply_moderation_action(
+        840003,
+        target_public_id=target_u.public_id,
+        action_type="WARNING",
+        reason="First warning by support",
+    )
+    assert warn_outcome.action_type == "WARNING"

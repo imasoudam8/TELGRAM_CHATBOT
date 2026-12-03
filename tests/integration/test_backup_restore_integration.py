@@ -200,7 +200,7 @@ async def test_live_postgres_backup_gpg_corruption_detection_and_restore_drill(
             passphrase=passphrase,
         )
         assert restore_res.target_db == restored_db_name
-        assert restore_res.alembic_revisions == ("1bd79760419b",)
+        assert restore_res.alembic_revisions == ("8f3c2d9a4e11",)
         assert restore_res.tables_count >= 18
         assert restore_res.triggers_count >= 7
         assert restore_res.users_count == 1

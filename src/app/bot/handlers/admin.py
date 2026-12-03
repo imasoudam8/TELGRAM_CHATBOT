@@ -69,7 +69,11 @@ from src.app.infrastructure.database.base import to_business_tz
 from src.app.infrastructure.database.session import DatabaseManager, get_database_manager
 from src.app.infrastructure.redis.client import RedisManager
 from src.app.modules.admin.config_service import AdminConfigService
-from src.app.modules.admin.rbac import ROLE_LABELS_PERSIAN, VALID_ADMIN_ROLES
+from src.app.modules.admin.rbac import (
+    MODERATOR_CONTROL_ROLES,
+    ROLE_LABELS_PERSIAN,
+    VALID_ADMIN_ROLES,
+)
 from src.app.modules.admin.schemas import (
     AdminActorDTO,
     AdminAuditLogPageDTO,
@@ -806,6 +810,10 @@ async def handle_admin_escalation_queue_callback(
         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
         if actor is None or not isinstance(callback.message, Message):
             return
+        if actor.role not in MODERATOR_CONTROL_ROLES:
+            await callback.answer("دسترسی کافی نیست.", show_alert=True)
+            await callback.message.answer("⛔ نقش شما مجاز به مشاهده پرونده‌های تشدیدشده نیست.")
+            return
 
         payload = (callback.data or "").replace(CB_ADM_ESC_QUEUE_PREFIX, "", 1)
         parts = payload.split(":", 1)
@@ -852,6 +860,10 @@ async def handle_admin_escalation_open_callback(
         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
         if actor is None or not isinstance(callback.message, Message):
             return
+        if actor.role not in MODERATOR_CONTROL_ROLES:
+            await callback.answer("دسترسی کافی نیست.", show_alert=True)
+            await callback.message.answer("⛔ نقش شما مجاز به مشاهده پرونده‌های تشدیدشده نیست.")
+            return
 
         raw_id = (callback.data or "").replace(CB_ADM_ESC_OPEN_PREFIX, "", 1).strip()
         try:
@@ -895,7 +907,7 @@ async def handle_admin_escalation_claim_callback(
         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
         if actor is None or not isinstance(callback.message, Message):
             return
-        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
+        if actor.role not in MODERATOR_CONTROL_ROLES:
             await callback.answer("دسترسی کافی نیست.", show_alert=True)
             await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
             return
@@ -943,7 +955,7 @@ async def handle_admin_escalation_resolve_start_callback(
         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
         if actor is None or not isinstance(callback.message, Message):
             return
-        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
+        if actor.role not in MODERATOR_CONTROL_ROLES:
             await callback.answer("دسترسی کافی نیست.", show_alert=True)
             await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
             return
@@ -985,6 +997,10 @@ async def handle_admin_escalation_notes_input(
     try:
         actor = await _get_admin_or_deny_message(message, state, admin_service)
         if actor is None:
+            return
+        if actor.role not in MODERATOR_CONTROL_ROLES:
+            await state.clear()
+            await message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
             return
 
         notes = (message.text or "").strip()
