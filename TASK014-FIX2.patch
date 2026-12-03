@@ -1,0 +1,476 @@
+diff --git a/src/app/bot/handlers/admin.py b/src/app/bot/handlers/admin.py
+index f51888b2910ef8c2dd49695ea571c538ca05ab1e..2354b4cde8051f9dc706b3930ca176cdd37475cd 100644
+--- a/src/app/bot/handlers/admin.py
++++ b/src/app/bot/handlers/admin.py
+@@ -69,7 +69,11 @@ from src.app.infrastructure.database.base import to_business_tz
+ from src.app.infrastructure.database.session import DatabaseManager, get_database_manager
+ from src.app.infrastructure.redis.client import RedisManager
+ from src.app.modules.admin.config_service import AdminConfigService
+-from src.app.modules.admin.rbac import ROLE_LABELS_PERSIAN, VALID_ADMIN_ROLES
++from src.app.modules.admin.rbac import (
++    MODERATOR_CONTROL_ROLES,
++    ROLE_LABELS_PERSIAN,
++    VALID_ADMIN_ROLES,
++)
+ from src.app.modules.admin.schemas import (
+     AdminActorDTO,
+     AdminAuditLogPageDTO,
+@@ -806,6 +810,10 @@ async def handle_admin_escalation_queue_callback(
+         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+         if actor is None or not isinstance(callback.message, Message):
+             return
++        if actor.role not in MODERATOR_CONTROL_ROLES:
++            await callback.answer("دسترسی کافی نیست.", show_alert=True)
++            await callback.message.answer("⛔ نقش شما مجاز به مشاهده پرونده‌های تشدیدشده نیست.")
++            return
+ 
+         payload = (callback.data or "").replace(CB_ADM_ESC_QUEUE_PREFIX, "", 1)
+         parts = payload.split(":", 1)
+@@ -852,6 +860,10 @@ async def handle_admin_escalation_open_callback(
+         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+         if actor is None or not isinstance(callback.message, Message):
+             return
++        if actor.role not in MODERATOR_CONTROL_ROLES:
++            await callback.answer("دسترسی کافی نیست.", show_alert=True)
++            await callback.message.answer("⛔ نقش شما مجاز به مشاهده پرونده‌های تشدیدشده نیست.")
++            return
+ 
+         raw_id = (callback.data or "").replace(CB_ADM_ESC_OPEN_PREFIX, "", 1).strip()
+         try:
+@@ -895,7 +907,7 @@ async def handle_admin_escalation_claim_callback(
+         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+         if actor is None or not isinstance(callback.message, Message):
+             return
+-        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
++        if actor.role not in MODERATOR_CONTROL_ROLES:
+             await callback.answer("دسترسی کافی نیست.", show_alert=True)
+             await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
+             return
+@@ -943,7 +955,7 @@ async def handle_admin_escalation_resolve_start_callback(
+         actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+         if actor is None or not isinstance(callback.message, Message):
+             return
+-        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
++        if actor.role not in MODERATOR_CONTROL_ROLES:
+             await callback.answer("دسترسی کافی نیست.", show_alert=True)
+             await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
+             return
+@@ -986,6 +998,10 @@ async def handle_admin_escalation_notes_input(
+         actor = await _get_admin_or_deny_message(message, state, admin_service)
+         if actor is None:
+             return
++        if actor.role not in MODERATOR_CONTROL_ROLES:
++            await state.clear()
++            await message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
++            return
+ 
+         notes = (message.text or "").strip()
+         if not notes:
+diff --git a/src/app/bot/keyboards/admin.py b/src/app/bot/keyboards/admin.py
+index 8e5cdeda405a9410c9081c99eb12f2bc9929af13..413b8b17c75e1921fe9a81c2442078bc9bdfde02 100644
+--- a/src/app/bot/keyboards/admin.py
++++ b/src/app/bot/keyboards/admin.py
+@@ -80,21 +80,23 @@ def get_admin_main_menu_keyboard(role: str) -> InlineKeyboardMarkup:
+                 callback_data=CB_ADM_USER_LOOKUP,
+             ),
+         ],
+-        [
+-            InlineKeyboardButton(
+-                text="⚠️ پرونده‌های تشدیدشده (۵+ گزارش)",
+-                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+-            )
+-        ],
+     ]
+ 
+     if role in MODERATOR_CONTROL_ROLES:
+-        rows.append(
++        rows.extend(
+             [
+-                InlineKeyboardButton(
+-                    text="🚫 مسدودسازی / رفع مسدودیت بین دو کاربر",
+-                    callback_data=CB_ADM_PAIR_MENU,
+-                )
++                [
++                    InlineKeyboardButton(
++                        text="⚠️ پرونده‌های تشدیدشده (۵+ گزارش)",
++                        callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
++                    )
++                ],
++                [
++                    InlineKeyboardButton(
++                        text="🚫 مسدودسازی / رفع مسدودیت بین دو کاربر",
++                        callback_data=CB_ADM_PAIR_MENU,
++                    )
++                ],
+             ]
+         )
+ 
+@@ -336,7 +338,7 @@ def get_user_inspection_keyboard(detail: AdminUserDetailDTO, role: str) -> Inlin
+             ]
+         )
+ 
+-    if detail.active_escalation_id is not None:
++    if role in MODERATOR_CONTROL_ROLES and detail.active_escalation_id is not None:
+         rows.append(
+             [
+                 InlineKeyboardButton(
+diff --git a/src/app/modules/admin/service.py b/src/app/modules/admin/service.py
+index 395d2210b3748a4bc6315ec01255931fd8328b7f..4ba55f057d7ba9a23ffb05e735eca6cfdb2355c7 100644
+--- a/src/app/modules/admin/service.py
++++ b/src/app/modules/admin/service.py
+@@ -106,7 +106,7 @@ class AdminService:
+ 
+         utc_now = now_utc()
+         async with self._db_manager.session() as session:
+-            await require_admin_actor_in_session(
++            actor = await require_admin_actor_in_session(
+                 session,
+                 allowed_roles=USER_INSPECT_ROLES,
+                 actor_telegram_id=actor_telegram_id,
+@@ -164,14 +164,16 @@ class AdminService:
+                     )
+                 ).scalar_one()
+             )
+-            active_escalation_id = (
+-                await session.execute(
+-                    select(ModerationEscalation.id).where(
+-                        ModerationEscalation.reported_user_id == target.id,
+-                        ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
++            active_escalation_id: int | None = None
++            if actor.role in MODERATOR_CONTROL_ROLES:
++                active_escalation_id = (
++                    await session.execute(
++                        select(ModerationEscalation.id).where(
++                            ModerationEscalation.reported_user_id == target.id,
++                            ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
++                        )
+                     )
+-                )
+-            ).scalar_one_or_none()
++                ).scalar_one_or_none()
+             recent_actions_rows = (
+                 (
+                     await session.execute(
+@@ -1697,7 +1699,7 @@ class AdminService:
+         async with self._db_manager.session() as session:
+             await require_admin_actor_in_session(
+                 session,
+-                allowed_roles=REPORT_VIEW_ROLES,
++                allowed_roles=MODERATOR_CONTROL_ROLES,
+                 actor_telegram_id=actor_telegram_id,
+             )
+ 
+@@ -1776,7 +1778,7 @@ class AdminService:
+         async with self._db_manager.session() as session:
+             await require_admin_actor_in_session(
+                 session,
+-                allowed_roles=REPORT_VIEW_ROLES,
++                allowed_roles=MODERATOR_CONTROL_ROLES,
+                 actor_telegram_id=actor_telegram_id,
+             )
+             return await self._build_escalation_detail_in_session(
+diff --git a/tests/integration/test_backup_restore_integration.py b/tests/integration/test_backup_restore_integration.py
+index 9625c8c2539705322b39a7f38994c54e2c5ce3ea..8c7ce936047aa32e6bdc3f8217b8292f3e2c8a70 100644
+--- a/tests/integration/test_backup_restore_integration.py
++++ b/tests/integration/test_backup_restore_integration.py
+@@ -200,7 +200,7 @@ async def test_live_postgres_backup_gpg_corruption_detection_and_restore_drill(
+             passphrase=passphrase,
+         )
+         assert restore_res.target_db == restored_db_name
+-        assert restore_res.alembic_revisions == ("1bd79760419b",)
++        assert restore_res.alembic_revisions == ("8f3c2d9a4e11",)
+         assert restore_res.tables_count >= 18
+         assert restore_res.triggers_count >= 7
+         assert restore_res.users_count == 1
+diff --git a/tests/integration/test_blocking_unblocking_escalation_integration.py b/tests/integration/test_blocking_unblocking_escalation_integration.py
+index 7605481d4988c1514b80181b9977e5bc0f2e6354..1f62e9f60f97ed58ff62fc9e408f27b4ff4c7bce 100644
+--- a/tests/integration/test_blocking_unblocking_escalation_integration.py
++++ b/tests/integration/test_blocking_unblocking_escalation_integration.py
+@@ -513,12 +513,60 @@ async def test_reporting_uniqueness_window_threshold_escalation_and_admin_review
+ 
+         # 6. Admin /admin review & RBAC workflow
+         admin_svc = AdminService(db, settings)
++        # MODERATOR & SUPER_ADMIN can read escalation queue/detail and active_escalation_id
++        assert (await admin_svc.list_escalations(mod_tg)).total_count >= 1
++        assert (await admin_svc.list_escalations(super_tg)).total_count >= 1
++        assert (await admin_svc.get_escalation_detail(mod_tg, esc_updated.id)).id == esc_updated.id
++        assert (
++            await admin_svc.get_escalation_detail(super_tg, esc_updated.id)
++        ).id == esc_updated.id
++        assert (
++            await admin_svc.lookup_user_by_public_id(mod_tg, target.public_id)
++        ).active_escalation_id == esc_updated.id
++
++        # SUPPORT is denied escalation read/write and active_escalation_id exposure
++        with pytest.raises(AdminPermissionError):
++            await admin_svc.list_escalations(support_tg)
++        with pytest.raises(AdminPermissionError):
++            await admin_svc.get_escalation_detail(support_tg, esc_updated.id)
+         with pytest.raises(AdminPermissionError):
+             await admin_svc.update_escalation_status(
+                 support_tg,
+                 esc_updated.id,
+                 new_status="UNDER_REVIEW",
+             )
++        assert (
++            await admin_svc.lookup_user_by_public_id(support_tg, target.public_id)
++        ).active_escalation_id is None
++
++        # Existing SUPPORT report capabilities remain intact
++        assert (await admin_svc.list_reports(support_tg)).total_count >= 5
++        assert (
++            await admin_svc.get_report_detail(support_tg, esc_updated.trigger_report_id)
++        ).id == esc_updated.trigger_report_id
++
++        # SUPPORT /admin menu hides escalation queue; forged escalation callbacks fail cleanly
++        await harness.send_command(support_tg, "/admin")
++        support_admin_call = harness.text_calls_for(support_tg)[-1]
++        support_menu_cbs = [
++            btn.callback_data
++            for row in support_admin_call.reply_markup.inline_keyboard
++            for btn in row
++        ]
++        assert not any(cb and cb.startswith(CB_ADM_ESC_QUEUE_PREFIX) for cb in support_menu_cbs)
++
++        for forged_cb in (
++            f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
++            f"{CB_ADM_ESC_OPEN_PREFIX}{esc_updated.id}",
++            f"{CB_ADM_ESC_CLAIM_PREFIX}{esc_updated.id}",
++            f"{CB_ADM_ESC_RESOLVE_PREFIX}{esc_updated.id}",
++        ):
++            await harness.press_button(
++                support_tg,
++                callback_data=forged_cb,
++                allow_missing_from_history=True,
++            )
++            assert "مجاز" in harness.latest_text_for(support_tg)
+ 
+         await harness.send_command(mod_tg, "/admin")
+         await harness.press_button(mod_tg, callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0")
+diff --git a/tests/unit/test_admin_moderation_handlers.py b/tests/unit/test_admin_moderation_handlers.py
+index 78dfcf8b284a4d6e0c63599ed350b9d2e490c0c6..a33dc59cc7e18cb3dc6c2e17bf49722400286746 100644
+--- a/tests/unit/test_admin_moderation_handlers.py
++++ b/tests/unit/test_admin_moderation_handlers.py
+@@ -20,6 +20,11 @@ from src.app.bot.handlers.admin import (
+     format_report_detail,
+     handle_admin_command,
+     handle_admin_config_confirm_callback,
++    handle_admin_escalation_claim_callback,
++    handle_admin_escalation_notes_input,
++    handle_admin_escalation_open_callback,
++    handle_admin_escalation_queue_callback,
++    handle_admin_escalation_resolve_start_callback,
+     handle_admin_home_callback,
+     handle_admin_wallet_confirm_callback,
+ )
+@@ -33,6 +38,10 @@ from src.app.bot.handlers.moderation import (
+ from src.app.bot.keyboards.admin import (
+     CB_ADM_CFG_CONFIRM_PREFIX,
+     CB_ADM_CFG_LIST,
++    CB_ADM_ESC_CLAIM_PREFIX,
++    CB_ADM_ESC_OPEN_PREFIX,
++    CB_ADM_ESC_QUEUE_PREFIX,
++    CB_ADM_ESC_RESOLVE_PREFIX,
+     CB_ADM_HOME,
+     CB_ADM_PAIR_MENU,
+     CB_ADM_ROLES,
+@@ -54,11 +63,13 @@ from src.app.modules.admin.rbac import ROLE_MODERATOR, ROLE_SUPER_ADMIN, ROLE_SU
+ from src.app.modules.admin.schemas import (
+     AdminAuditLogDTO,
+     AdminAuditLogPageDTO,
++    AdminPermissionError,
+     AdminUserDetailDTO,
+     ReportDetailDTO,
+ )
++from src.app.modules.admin.service import AdminService
+ from src.app.modules.chat.models import ActiveChatParticipant, ChatSession
+-from src.app.modules.moderation.models import Report
++from src.app.modules.moderation.models import ModerationEscalation, Report
+ from src.app.modules.profiles.service import ProfileData, ProfileService
+ from src.app.modules.users.service import UserService
+ from src.app.modules.wallet.schemas import (
+@@ -147,15 +158,18 @@ def test_role_filtered_keyboards_and_64_byte_callback_limit() -> None:
+     assert CB_ADM_WALLET_MENU not in support_cbs
+     assert CB_ADM_CFG_LIST not in support_cbs
+     assert CB_ADM_ROLES not in support_cbs
++    assert not any(cb and cb.startswith(CB_ADM_ESC_QUEUE_PREFIX) for cb in support_cbs)
+ 
+     mod_kb = get_admin_main_menu_keyboard(ROLE_MODERATOR)
+     mod_cbs = [btn.callback_data for row in mod_kb.inline_keyboard for btn in row]
+     assert CB_ADM_PAIR_MENU in mod_cbs
++    assert f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0" in mod_cbs
+     assert CB_ADM_WALLET_MENU not in mod_cbs
+     assert CB_ADM_CFG_LIST not in mod_cbs
+ 
+     super_kb = get_admin_main_menu_keyboard(ROLE_SUPER_ADMIN)
+     super_cbs = [btn.callback_data for row in super_kb.inline_keyboard for btn in row]
++    assert f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0" in super_cbs
+     assert CB_ADM_WALLET_MENU in super_cbs
+     assert CB_ADM_CFG_LIST in super_cbs
+     assert CB_ADM_ROLES in super_cbs
+@@ -185,7 +199,22 @@ def test_role_filtered_keyboards_and_64_byte_callback_limit() -> None:
+         reports_against_count=1,
+         reports_submitted_count=0,
+         recent_actions=(),
++        distinct_reporters_30d=5,
++        active_escalation_id=42,
+     )
++    support_inspect_cbs = [
++        btn.callback_data
++        for row in get_user_inspection_keyboard(sample_user, ROLE_SUPPORT).inline_keyboard
++        for btn in row
++    ]
++    assert not any(cb and cb.startswith(CB_ADM_ESC_OPEN_PREFIX) for cb in support_inspect_cbs)
++    mod_inspect_cbs = [
++        btn.callback_data
++        for row in get_user_inspection_keyboard(sample_user, ROLE_MODERATOR).inline_keyboard
++        for btn in row
++    ]
++    assert f"{CB_ADM_ESC_OPEN_PREFIX}42" in mod_inspect_cbs
++
+     sample_report = ReportDetailDTO(
+         id=999999,
+         category="HARASSMENT",
+@@ -531,3 +560,142 @@ async def test_active_chat_report_flow_does_not_relay_report_text_to_partner(
+         rep = (await session.execute(select(Report))).scalar_one()
+         assert rep.reported_user_id == u2.id
+         assert rep.description == "این کاربر پیام تهدیدآمیز فرستاد"
++
++
++@pytest.mark.asyncio
++async def test_support_role_denied_moderation_escalation_handlers_and_service(
++    sqlite_engine: AsyncEngine,
++    test_settings: Settings,
++) -> None:
++    """Verify SUPPORT is blocked from escalation read/write while reports and warnings work."""
++    db = SQLiteDBWrapper(sqlite_engine)
++    u_svc = UserService(db)  # type: ignore[arg-type]
++    super_u, _ = await u_svc.register_adult_user(840001, test_settings.business_timezone)
++    mod_u, _ = await u_svc.register_adult_user(840002, test_settings.business_timezone)
++    sup_u, _ = await u_svc.register_adult_user(840003, test_settings.business_timezone)
++    reporter_u, _ = await u_svc.register_adult_user(840004, test_settings.business_timezone)
++    target_u, _ = await u_svc.register_adult_user(840005, test_settings.business_timezone)
++
++    now = datetime.now(UTC)
++    async with db.session() as session:
++        session.add_all(
++            [
++                AdminUser(user_id=super_u.id, role=ROLE_SUPER_ADMIN, is_active=True),
++                AdminUser(user_id=mod_u.id, role=ROLE_MODERATOR, is_active=True),
++                AdminUser(user_id=sup_u.id, role=ROLE_SUPPORT, is_active=True),
++            ]
++        )
++        rep = Report(
++            reporter_id=reporter_u.id,
++            reported_user_id=target_u.id,
++            category="SPAM",
++            status="PENDING",
++            description="spam report",
++        )
++        session.add(rep)
++        await session.flush()
++        esc = ModerationEscalation(
++            reported_user_id=target_u.id,
++            distinct_reporter_count=5,
++            window_days=30,
++            window_start_at=now,
++            window_end_at=now,
++            status="OPEN",
++            trigger_report_id=rep.id,
++        )
++        session.add(esc)
++        await session.flush()
++        rep_id = rep.id
++        esc_id = esc.id
++
++    adm_svc = AdminService(db, test_settings)  # type: ignore[arg-type]
++
++    # MODERATOR and SUPER_ADMIN can list/get escalations and see active_escalation_id
++    mod_page = await adm_svc.list_escalations(840002)
++    super_page = await adm_svc.list_escalations(840001)
++    assert mod_page.total_count == 1
++    assert super_page.total_count == 1
++    assert (await adm_svc.get_escalation_detail(840002, esc_id)).id == esc_id
++    assert (await adm_svc.get_escalation_detail(840001, esc_id)).id == esc_id
++    assert (
++        await adm_svc.lookup_user_by_public_id(840002, target_u.public_id)
++    ).active_escalation_id == esc_id
++    assert (
++        await adm_svc.lookup_user_by_public_id(840001, target_u.public_id)
++    ).active_escalation_id == esc_id
++
++    # SUPPORT cannot read escalation queue/detail or inspect active_escalation_id
++    with pytest.raises(AdminPermissionError):
++        await adm_svc.list_escalations(840003)
++    with pytest.raises(AdminPermissionError):
++        await adm_svc.get_escalation_detail(840003, esc_id)
++
++    sup_detail = await adm_svc.lookup_user_by_public_id(840003, target_u.public_id)
++    assert sup_detail.active_escalation_id is None
++    assert "پرونده تشدیدشده فعال" not in format_admin_user_detail(sup_detail, test_settings)
++
++    # Forged callbacks and FSM notes submission by SUPPORT are rejected cleanly
++    dp = Dispatcher(storage=MemoryStorage())
++    state = dp.fsm.get_context(bot=MagicMock(), chat_id=840003, user_id=840003)
++
++    cb_q = _make_callback(840003, f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0")
++    await handle_admin_escalation_queue_callback(
++        cb_q,
++        state,
++        db_manager=db,
++        settings=test_settings,  # type: ignore[arg-type]
++    )
++    assert cb_q.answer.call_args.kwargs.get("show_alert") is True
++    assert "مجاز" in cb_q.message.answer.call_args[0][0]
++
++    cb_op = _make_callback(840003, f"{CB_ADM_ESC_OPEN_PREFIX}{esc_id}")
++    await handle_admin_escalation_open_callback(
++        cb_op,
++        state,
++        db_manager=db,
++        settings=test_settings,  # type: ignore[arg-type]
++    )
++    assert cb_op.answer.call_args.kwargs.get("show_alert") is True
++    assert "مجاز" in cb_op.message.answer.call_args[0][0]
++
++    cb_cl = _make_callback(840003, f"{CB_ADM_ESC_CLAIM_PREFIX}{esc_id}")
++    await handle_admin_escalation_claim_callback(
++        cb_cl,
++        state,
++        db_manager=db,
++        settings=test_settings,  # type: ignore[arg-type]
++    )
++    assert cb_cl.answer.call_args.kwargs.get("show_alert") is True
++
++    cb_rv = _make_callback(840003, f"{CB_ADM_ESC_RESOLVE_PREFIX}{esc_id}")
++    await handle_admin_escalation_resolve_start_callback(
++        cb_rv,
++        state,
++        db_manager=db,
++        settings=test_settings,  # type: ignore[arg-type]
++    )
++    assert cb_rv.answer.call_args.kwargs.get("show_alert") is True
++
++    await state.set_state(AdminSG.waiting_for_escalation_notes)
++    await state.update_data(resolve_escalation_id=esc_id)
++    msg_notes = _make_message(840003, "forged resolution notes")
++    await handle_admin_escalation_notes_input(
++        msg_notes,
++        state,
++        db_manager=db,
++        settings=test_settings,  # type: ignore[arg-type]
++    )
++    assert await state.get_state() is None
++    assert "مجاز" in msg_notes.answer.call_args[0][0]
++
++    # Existing SUPPORT permissions for regular reports and WARNING remain intact
++    rep_page = await adm_svc.list_reports(840003)
++    assert rep_page.total_count == 1
++    assert (await adm_svc.get_report_detail(840003, rep_id)).id == rep_id
++    warn_outcome = await adm_svc.apply_moderation_action(
++        840003,
++        target_public_id=target_u.public_id,
++        action_type="WARNING",
++        reason="First warning by support",
++    )
++    assert warn_outcome.action_type == "WARNING"
