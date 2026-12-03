@@ -5,11 +5,15 @@ import logging
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.infrastructure.database.base import now_utc
 from src.app.infrastructure.database.session import DatabaseManager
+from src.app.modules.admin.models import AdminUser
+from src.app.modules.admin.rbac import MODERATOR_CONTROL_ROLES
 from src.app.modules.chat.models import (
     ActiveChatParticipant,
     ChatMessage,
@@ -17,11 +21,12 @@ from src.app.modules.chat.models import (
     MessageEvidenceHold,
 )
 from src.app.modules.moderation.enforcement import as_utc, reconcile_user_suspension_in_session
-from src.app.modules.moderation.models import Report
+from src.app.modules.moderation.models import ModerationEscalation, Report
 from src.app.modules.moderation.schemas import (
     MAX_REPORT_DESCRIPTION_LENGTH,
     REPORT_CATEGORIES,
-    REPORT_COOLDOWN_MINUTES,
+    REPORT_ESCALATION_THRESHOLD,
+    REPORT_ESCALATION_WINDOW_DAYS,
     REPORT_EVIDENCE_MESSAGE_LIMIT,
     ReportSubmissionResult,
 )
@@ -53,7 +58,7 @@ def validate_report_description(description: str | None) -> str | None:
 
 
 class ReportService:
-    """Manages user abuse report submission and metadata-only evidence holds."""
+    """Manages user abuse report submission, duplicate prevention, and escalation alerts."""
 
     def __init__(self, db_manager: DatabaseManager) -> None:
         self._db_manager = db_manager
@@ -69,9 +74,9 @@ class ReportService:
         reported_message_id: int | None = None,
         description: str | None = None,
     ) -> ReportSubmissionResult:
-        """Create a PENDING report with duplicate protection and evidence-hold metadata.
+        """Create a PENDING report with duplicate protection, evidence holds, and escalation check.
 
-        Never stores plaintext message bodies in reports or evidence holds.
+        Never stores plaintext message bodies and never auto-bans/auto-suspends targets.
         """
         norm_category = validate_report_category(category)
         clean_desc = validate_report_description(description)
@@ -157,8 +162,13 @@ class ReportService:
                 status="PENDING",
                 created_at=utc_now,
             )
-            session.add(report)
-            await session.flush()
+            try:
+                async with session.begin_nested():
+                    session.add(report)
+                    await session.flush()
+            except IntegrityError as exc:
+                raise ValueError("امکان ثبت گزارش تکراری برای این کاربر وجود ندارد.") from exc
+
             await session.refresh(report)
 
             holds_created = 0
@@ -172,16 +182,32 @@ class ReportService:
                     utc_now=utc_now,
                 )
 
+            (
+                escalation_triggered,
+                escalation_id,
+                distinct_reporters_30d,
+                admin_telegram_ids,
+            ) = await self._evaluate_threshold_escalation_in_session(
+                session,
+                target_user_id=target.id,
+                trigger_report_id=report.id,
+                utc_now=utc_now,
+            )
+
             reporter.last_activity_at = utc_now
             await session.flush()
 
             logger.info(
-                "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s",
+                "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s "
+                "distinct_30d=%s escalation_triggered=%s escalation_id=%s",
                 report.id,
                 reporter.id,
                 target.id,
                 norm_category,
                 holds_created,
+                distinct_reporters_30d,
+                escalation_triggered,
+                escalation_id,
             )
 
             return ReportSubmissionResult(
@@ -192,7 +218,31 @@ class ReportService:
                 chat_session_id=report.chat_session_id,
                 evidence_holds_created=holds_created,
                 created_at=as_utc(report.created_at),
+                escalation_triggered=escalation_triggered,
+                escalation_id=escalation_id,
+                distinct_reporters_30d=distinct_reporters_30d,
+                escalation_admin_telegram_ids=admin_telegram_ids,
             )
+
+    async def record_escalation_alert_delivery(
+        self,
+        escalation_id: int,
+        *,
+        recipient_count: int,
+    ) -> None:
+        """Persist when threshold alert notifications were dispatched to admins."""
+        utc_now = now_utc()
+        async with self._db_manager.session() as session:
+            esc = (
+                await session.execute(
+                    select(ModerationEscalation).where(ModerationEscalation.id == escalation_id)
+                )
+            ).scalar_one_or_none()
+            if esc is not None:
+                esc.alert_sent_at = utc_now
+                esc.alert_recipient_count = max(0, recipient_count)
+                esc.updated_at = utc_now
+                await session.flush()
 
     async def submit_active_chat_report(
         self,
@@ -247,29 +297,185 @@ class ReportService:
         chat_session_id: uuid.UUID | None,
         utc_now,
     ) -> None:
+        # 1. One active PENDING report per (reporter, target) pair across all contexts
         pending_stmt = select(Report.id).where(
             Report.reporter_id == reporter_id,
             Report.reported_user_id == reported_user_id,
             Report.status == "PENDING",
         )
-        if chat_session_id is not None:
-            pending_stmt = pending_stmt.where(Report.chat_session_id == chat_session_id)
-        else:
-            pending_stmt = pending_stmt.where(Report.chat_session_id.is_(None))
-
         if (await session.execute(pending_stmt.limit(1))).scalar_one_or_none() is not None:
-            raise ValueError("گزارش قبلی شما برای این مورد همچنان در صف بررسی است.")
+            raise ValueError("گزارش قبلی شما برای این کاربر همچنان در صف بررسی است.")
 
-        cooldown_cutoff = utc_now - timedelta(minutes=REPORT_COOLDOWN_MINUTES)
+        # 2. Never allow duplicate reports for the same chat session
+        if chat_session_id is not None:
+            chat_stmt = select(Report.id).where(
+                Report.reporter_id == reporter_id,
+                Report.reported_user_id == reported_user_id,
+                Report.chat_session_id == chat_session_id,
+            )
+            if (await session.execute(chat_stmt.limit(1))).scalar_one_or_none() is not None:
+                raise ValueError("شما قبلاً برای این گفتگو علیه این کاربر گزارش ثبت کرده‌اید.")
+
+        # 3. Rolling 30-day duplicate guard preventing inflated distinct/repeated reporting
+        window_cutoff = utc_now - timedelta(days=REPORT_ESCALATION_WINDOW_DAYS)
         recent_stmt = select(Report.id).where(
             Report.reporter_id == reporter_id,
             Report.reported_user_id == reported_user_id,
-            Report.created_at >= cooldown_cutoff,
+            Report.created_at >= window_cutoff,
         )
-        if chat_session_id is not None:
-            recent_stmt = recent_stmt.where(Report.chat_session_id == chat_session_id)
         if (await session.execute(recent_stmt.limit(1))).scalar_one_or_none() is not None:
-            raise ValueError("شما به تازگی گزارشی برای این کاربر ثبت کرده‌اید. لطفاً کمی صبر کنید.")
+            raise ValueError(
+                "شما در ۳۰ روز گذشته گزارشی علیه این کاربر ثبت کرده‌اید و "
+                "امکان ثبت گزارش تکراری وجود ندارد."
+            )
+
+    @staticmethod
+    async def _evaluate_threshold_escalation_in_session(
+        session: AsyncSession,
+        *,
+        target_user_id: int,
+        trigger_report_id: int,
+        utc_now,
+    ) -> tuple[bool, int | None, int, tuple[int, ...]]:
+        """Evaluate rolling 30d distinct-reporter threshold and create an escalation once."""
+        window_cutoff = utc_now - timedelta(days=REPORT_ESCALATION_WINDOW_DAYS)
+        rolling_distinct = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(Report.reporter_id))).where(
+                        Report.reported_user_id == target_user_id,
+                        Report.created_at >= window_cutoff,
+                    )
+                )
+            ).scalar_one()
+        )
+
+        # If an active escalation already exists (OPEN or UNDER_REVIEW), update count silently
+        active_esc = (
+            await session.execute(
+                select(ModerationEscalation)
+                .where(
+                    ModerationEscalation.reported_user_id == target_user_id,
+                    ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if active_esc is not None:
+            active_esc.distinct_reporter_count = max(
+                active_esc.distinct_reporter_count,
+                rolling_distinct,
+                REPORT_ESCALATION_THRESHOLD,
+            )
+            active_esc.window_start_at = window_cutoff
+            active_esc.window_end_at = utc_now
+            active_esc.updated_at = utc_now
+            await session.flush()
+            return False, active_esc.id, rolling_distinct, ()
+
+        # Respect any recently resolved escalation so prior resolved wave doesn't double-fire
+        last_resolved = (
+            await session.execute(
+                select(ModerationEscalation)
+                .where(
+                    ModerationEscalation.reported_user_id == target_user_id,
+                    ModerationEscalation.status == "RESOLVED",
+                )
+                .order_by(desc(ModerationEscalation.reviewed_at), desc(ModerationEscalation.id))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        effective_cutoff = window_cutoff
+        if last_resolved is not None and last_resolved.reviewed_at is not None:
+            resolved_ts = as_utc(last_resolved.reviewed_at)
+            if resolved_ts > effective_cutoff:
+                effective_cutoff = resolved_ts
+
+        distinct_since_cutoff = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(Report.reporter_id))).where(
+                        Report.reported_user_id == target_user_id,
+                        Report.created_at >= effective_cutoff,
+                    )
+                )
+            ).scalar_one()
+        )
+        if distinct_since_cutoff < REPORT_ESCALATION_THRESHOLD:
+            return False, None, rolling_distinct, ()
+
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
+        created_escalation_id: int | None = None
+        if dialect_name == "postgresql":
+            stmt = (
+                pg_insert(ModerationEscalation)
+                .values(
+                    reported_user_id=target_user_id,
+                    trigger_report_id=trigger_report_id,
+                    distinct_reporter_count=distinct_since_cutoff,
+                    window_days=REPORT_ESCALATION_WINDOW_DAYS,
+                    window_start_at=effective_cutoff,
+                    window_end_at=utc_now,
+                    status="OPEN",
+                    alert_recipient_count=0,
+                    created_at=utc_now,
+                    updated_at=utc_now,
+                )
+                .on_conflict_do_nothing(
+                    index_elements=["reported_user_id"],
+                    index_where=text("status IN ('OPEN', 'UNDER_REVIEW')"),
+                )
+                .returning(ModerationEscalation.id)
+            )
+            created_escalation_id = (await session.execute(stmt)).scalar_one_or_none()
+        else:
+            esc = ModerationEscalation(
+                reported_user_id=target_user_id,
+                trigger_report_id=trigger_report_id,
+                distinct_reporter_count=distinct_since_cutoff,
+                window_days=REPORT_ESCALATION_WINDOW_DAYS,
+                window_start_at=effective_cutoff,
+                window_end_at=utc_now,
+                status="OPEN",
+                alert_recipient_count=0,
+                created_at=utc_now,
+                updated_at=utc_now,
+            )
+            try:
+                async with session.begin_nested():
+                    session.add(esc)
+                    await session.flush()
+                created_escalation_id = esc.id
+            except IntegrityError:
+                created_escalation_id = None
+
+        if created_escalation_id is None:
+            existing_after_race = (
+                await session.execute(
+                    select(ModerationEscalation.id).where(
+                        ModerationEscalation.reported_user_id == target_user_id,
+                        ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
+                    )
+                )
+            ).scalar_one_or_none()
+            return False, existing_after_race, rolling_distinct, ()
+
+        admin_tg_rows = (
+            await session.execute(
+                select(User.telegram_user_id)
+                .join(AdminUser, AdminUser.user_id == User.id)
+                .where(
+                    AdminUser.is_active.is_(True),
+                    AdminUser.role.in_(tuple(MODERATOR_CONTROL_ROLES)),
+                    User.status == "ACTIVE",
+                )
+                .order_by(AdminUser.user_id.asc())
+            )
+        ).all()
+        admin_telegram_ids = tuple(int(row[0]) for row in admin_tg_rows)
+
+        return True, created_escalation_id, distinct_since_cutoff, admin_telegram_ids
 
     @staticmethod
     async def _create_user_report_evidence_holds(

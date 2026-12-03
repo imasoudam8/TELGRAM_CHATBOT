@@ -64,3 +64,4 @@ class AdminSG(StatesGroup):
     waiting_for_role_public_id = State()
     waiting_for_role_reason = State()
     confirming_role_change = State()
+    waiting_for_escalation_notes = State()

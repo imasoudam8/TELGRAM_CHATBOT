@@ -20,6 +20,10 @@ from src.app.bot.keyboards.admin import (
     CB_ADM_CFG_CONFIRM_PREFIX,
     CB_ADM_CFG_LIST,
     CB_ADM_CFG_SELECT_PREFIX,
+    CB_ADM_ESC_CLAIM_PREFIX,
+    CB_ADM_ESC_OPEN_PREFIX,
+    CB_ADM_ESC_QUEUE_PREFIX,
+    CB_ADM_ESC_RESOLVE_PREFIX,
     CB_ADM_HOME,
     CB_ADM_MOD_PREFIX,
     CB_ADM_PAIR_BLK,
@@ -48,6 +52,8 @@ from src.app.bot.keyboards.admin import (
     get_admin_main_menu_keyboard,
     get_audit_logs_keyboard,
     get_confirm_action_keyboard,
+    get_escalation_detail_keyboard,
+    get_escalation_queue_keyboard,
     get_pair_block_menu_keyboard,
     get_report_detail_keyboard,
     get_report_queue_keyboard,
@@ -72,6 +78,8 @@ from src.app.modules.admin.schemas import (
     AdminPermissionError,
     AdminUserDetailDTO,
     AdminValidationError,
+    ModerationEscalationDetailDTO,
+    ModerationEscalationPageDTO,
     ModerationOutcomeDTO,
     ReportDetailDTO,
     ReportQueuePageDTO,
@@ -115,6 +123,12 @@ REPORT_STATUS_LABELS: dict[str, str] = {
     "REVIEWED": "👁 بررسی‌شده",
     "ACTIONED": "✅ اقدام‌شده",
     "DISMISSED": "🗑 ردشده",
+}
+
+ESCALATION_STATUS_LABELS: dict[str, str] = {
+    "OPEN": "🚨 باز (نیازمند بررسی)",
+    "UNDER_REVIEW": "👁 در حال بررسی",
+    "RESOLVED": "✅ بررسی و بسته شده",
 }
 
 MOD_ACTION_LABELS: dict[str, str] = {
@@ -189,9 +203,15 @@ def format_admin_user_detail(detail: AdminUserDetailDTO, settings: Settings) -> 
             f"💬 در گفتگوی فعال: {'بله' if detail.in_active_chat else 'خیر'}",
             f"🚨 گزارش‌های دریافتی: <b>{detail.reports_against_count}</b> | "
             f"گزارش‌های ارسالی: <b>{detail.reports_submitted_count}</b>",
+            f"📊 گزارش‌دهندگان یکتا (۳۰ روز اخیر): <b>{detail.distinct_reporters_30d} نفر</b>",
             f"🕒 آخرین فعالیت: {_fmt_dt(detail.last_activity_at, settings)}",
         ]
     )
+    if detail.active_escalation_id is not None:
+        lines.append(
+            f"⚠️ پرونده تشدیدشده فعال: <code>#{detail.active_escalation_id}</code> "
+            "(نیازمند بررسی دستی ناظر)"
+        )
     if detail.admin_role:
         adm_state = "فعال" if detail.admin_is_active else "غیرفعال"
         lines.append(f"🛡 نقش مدیریتی: <b>{html.escape(detail.admin_role)}</b> ({adm_state})")
@@ -269,6 +289,62 @@ def format_report_detail(detail: ReportDetailDTO, settings: Settings) -> str:
             f"hash: <code>{html.escape(hold.message_content_hash[:12])}…</code>"
         )
 
+    return "\n".join(lines)
+
+
+def format_escalation_queue(page: ModerationEscalationPageDTO, settings: Settings) -> str:
+    """Format paginated threshold-triggered escalations queue."""
+    status_lbl = ESCALATION_STATUS_LABELS.get(page.status_filter, html.escape(page.status_filter))
+    if page.status_filter == "ALL":
+        status_lbl = "همه وضعیت‌ها"
+    if not page.items:
+        return (
+            f"⚠️ <b>صف پرونده‌های تشدیدشده ({status_lbl})</b>\n\n"
+            "در حال حاضر پرونده‌ای در این بخش وجود ندارد."
+        )
+
+    lines = [f"⚠️ <b>صف پرونده‌های تشدیدشده ({status_lbl} — مجموع {page.total_count} مورد)</b>\n"]
+    for item in page.items:
+        lines.append(
+            f"• <b>#{item.id}</b> | هدف: <code>{html.escape(item.reported_public_id)}</code> | "
+            f"{item.distinct_reporter_count} گزارشگر یکتا ({_fmt_dt(item.created_at, settings)})"
+        )
+    lines.append("\nبرای بررسی دستی و تعیین تکلیف، روی پرونده کلیک کنید:")
+    return "\n".join(lines)
+
+
+def format_escalation_detail(detail: ModerationEscalationDetailDTO, settings: Settings) -> str:
+    """Format privacy-safe escalation inspection view (no reporter Telegram IDs)."""
+    status_lbl = ESCALATION_STATUS_LABELS.get(detail.status, html.escape(detail.status))
+    acc_lbl = ACCOUNT_STATUS_LABELS.get(
+        detail.reported_account_status, html.escape(detail.reported_account_status)
+    )
+    lines = [
+        f"⚠️ <b>جزئیات پرونده تشدیدشده #{detail.id}</b>",
+        "",
+        f"📊 وضعیت پرونده: {status_lbl}",
+        f"🎯 کاربر هدف: <code>{html.escape(detail.reported_public_id)}</code> ({acc_lbl})",
+        f"🔇 محدودیت گفتگوی فعلی: {'بله' if detail.reported_is_chat_restricted else 'خیر'}",
+        f"👥 گزارش‌دهندگان یکتا در زمان ثبت تشدید: <b>{detail.distinct_reporter_count} نفر</b>",
+        f"📆 گزارش‌دهندگان یکتا در {detail.window_days} روز اخیر: "
+        f"<b>{detail.rolling_30d_distinct_reporters} نفر</b>",
+        f"🕒 زمان ایجاد پرونده: {_fmt_dt(detail.created_at, settings)}",
+    ]
+    if detail.trigger_report_id is not None:
+        lines.append(f"📄 شماره گزارش محرک: <code>#{detail.trigger_report_id}</code>")
+    if detail.recent_report_ids:
+        refs = ", ".join(f"#{rid}" for rid in detail.recent_report_ids[:5])
+        lines.append(f"🗂 آخرین گزارش‌های دوره: <code>{refs}</code>")
+    if detail.reviewed_by_public_id:
+        lines.append(f"🛡 ناظر مسئول: <code>{html.escape(detail.reviewed_by_public_id)}</code>")
+    if detail.reviewed_at is not None:
+        lines.append(f"⏱ زمان بررسی نهایی: {_fmt_dt(detail.reviewed_at, settings)}")
+    if detail.resolution_notes:
+        lines.append(f"🗒 یادداشت بررسی: {html.escape(detail.resolution_notes)}")
+    lines.append(
+        "\nℹ️ اعمال هرگونه مسدودیت یا تعلیق فقط پس از بررسی دستی ناظر "
+        "از طریق پرونده کاربر انجام می‌شود."
+    )
     return "\n".join(lines)
 
 
@@ -708,6 +784,243 @@ async def handle_admin_report_notes_input(
         await message.answer(f"❌ {html.escape(str(err))}")
     except Exception as exc:
         logger.error("Error resolving report: %s", type(exc).__name__)
+        await state.clear()
+        await message.answer(MSG_GENERIC_ERROR)
+
+
+# =============================================================================
+# Moderation Escalations Queue & Manual Review
+# =============================================================================
+async def handle_admin_escalation_queue_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db_manager: DatabaseManager | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Show paginated threshold-triggered escalations queue."""
+    resolved_settings = settings or get_settings()
+    resolved_db = db_manager or get_database_manager(resolved_settings)
+    admin_service = AdminService(resolved_db, resolved_settings)
+
+    try:
+        actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+        if actor is None or not isinstance(callback.message, Message):
+            return
+
+        payload = (callback.data or "").replace(CB_ADM_ESC_QUEUE_PREFIX, "", 1)
+        parts = payload.split(":", 1)
+        status_filter = parts[0] if parts and parts[0] else "OPEN"
+        try:
+            offset = max(0, int(parts[1])) if len(parts) > 1 else 0
+        except ValueError:
+            offset = 0
+
+        await callback.answer()
+        page = await admin_service.list_escalations(
+            callback.from_user.id,  # type: ignore[union-attr]
+            status_filter=status_filter,
+            offset=offset,
+            limit=ADMIN_PAGE_SIZE,
+        )
+        await callback.message.answer(
+            format_escalation_queue(page, resolved_settings),
+            reply_markup=get_escalation_queue_keyboard(page),
+        )
+    except DOMAIN_ERRORS as err:
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer(f"❌ {html.escape(str(err))}")
+    except Exception as exc:
+        logger.error("Error listing admin escalations: %s", type(exc).__name__)
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer(MSG_GENERIC_ERROR)
+
+
+async def handle_admin_escalation_open_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db_manager: DatabaseManager | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Inspect a specific moderation escalation case."""
+    resolved_settings = settings or get_settings()
+    resolved_db = db_manager or get_database_manager(resolved_settings)
+    admin_service = AdminService(resolved_db, resolved_settings)
+
+    try:
+        actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+        if actor is None or not isinstance(callback.message, Message):
+            return
+
+        raw_id = (callback.data or "").replace(CB_ADM_ESC_OPEN_PREFIX, "", 1).strip()
+        try:
+            escalation_id = int(raw_id)
+        except ValueError:
+            await callback.answer("شناسه پرونده نامعتبر است.", show_alert=True)
+            return
+
+        await callback.answer()
+        detail = await admin_service.get_escalation_detail(
+            callback.from_user.id,  # type: ignore[union-attr]
+            escalation_id,
+        )
+        await callback.message.answer(
+            format_escalation_detail(detail, resolved_settings),
+            reply_markup=get_escalation_detail_keyboard(detail, actor.role),
+        )
+    except DOMAIN_ERRORS as err:
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer(f"❌ {html.escape(str(err))}")
+    except Exception as exc:
+        logger.error("Error opening escalation detail: %s", type(exc).__name__)
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer(MSG_GENERIC_ERROR)
+
+
+async def handle_admin_escalation_claim_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db_manager: DatabaseManager | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Mark an OPEN escalation as UNDER_REVIEW with audit log."""
+    resolved_settings = settings or get_settings()
+    resolved_db = db_manager or get_database_manager(resolved_settings)
+    admin_service = AdminService(resolved_db, resolved_settings)
+
+    try:
+        actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+        if actor is None or not isinstance(callback.message, Message):
+            return
+        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
+            await callback.answer("دسترسی کافی نیست.", show_alert=True)
+            await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
+            return
+
+        raw_id = (callback.data or "").replace(CB_ADM_ESC_CLAIM_PREFIX, "", 1).strip()
+        try:
+            escalation_id = int(raw_id)
+        except ValueError:
+            await callback.answer("شناسه پرونده نامعتبر است.", show_alert=True)
+            return
+
+        detail, audit_id = await admin_service.update_escalation_status(
+            callback.from_user.id,  # type: ignore[union-attr]
+            escalation_id,
+            new_status="UNDER_REVIEW",
+        )
+        await callback.answer("پرونده در وضعیت در حال بررسی ثبت شد.")
+        await callback.message.answer(
+            f"👁 پرونده تشدیدشده <code>#{detail.id}</code> در حال بررسی ثبت شد "
+            f"(Audit <code>#{audit_id}</code>).\n\n"
+            + format_escalation_detail(detail, resolved_settings),
+            reply_markup=get_escalation_detail_keyboard(detail, actor.role),
+        )
+    except DOMAIN_ERRORS as err:
+        await callback.answer(str(err)[:180], show_alert=True)
+    except Exception as exc:
+        logger.error("Error claiming escalation: %s", type(exc).__name__)
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer(MSG_GENERIC_ERROR)
+
+
+async def handle_admin_escalation_resolve_start_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    db_manager: DatabaseManager | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Prompt moderator/super-admin for mandatory notes before resolving an escalation."""
+    resolved_settings = settings or get_settings()
+    resolved_db = db_manager or get_database_manager(resolved_settings)
+    admin_service = AdminService(resolved_db, resolved_settings)
+
+    try:
+        actor = await _get_admin_or_deny_callback(callback, state, admin_service)
+        if actor is None or not isinstance(callback.message, Message):
+            return
+        if actor.role not in {"MODERATOR", "SUPER_ADMIN"}:
+            await callback.answer("دسترسی کافی نیست.", show_alert=True)
+            await callback.message.answer("⛔ نقش شما مجاز به تغییر وضعیت پرونده تشدیدشده نیست.")
+            return
+
+        raw_id = (callback.data or "").replace(CB_ADM_ESC_RESOLVE_PREFIX, "", 1).strip()
+        try:
+            escalation_id = int(raw_id)
+        except ValueError:
+            await callback.answer("شناسه پرونده نامعتبر است.", show_alert=True)
+            return
+
+        await callback.answer()
+        await state.clear()
+        await state.set_state(AdminSG.waiting_for_escalation_notes)
+        await state.update_data(resolve_escalation_id=escalation_id)
+        await callback.message.answer(
+            f"📝 بستن و ثبت نتیجه پرونده تشدیدشده <code>#{escalation_id}</code>\n\n"
+            "لطفاً یادداشت بررسی دستی و تصمیم نهایی خود را وارد کنید (الزامی):",
+            reply_markup=get_admin_cancel_keyboard(),
+        )
+    except Exception as exc:
+        logger.error("Error starting escalation resolution: %s", type(exc).__name__)
+        await callback.answer()
+
+
+async def handle_admin_escalation_notes_input(
+    message: Message,
+    state: FSMContext,
+    db_manager: DatabaseManager | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Resolve an escalation case with mandatory review notes."""
+    if message.from_user is None:
+        return
+    resolved_settings = settings or get_settings()
+    resolved_db = db_manager or get_database_manager(resolved_settings)
+    admin_service = AdminService(resolved_db, resolved_settings)
+
+    try:
+        actor = await _get_admin_or_deny_message(message, state, admin_service)
+        if actor is None:
+            return
+
+        notes = (message.text or "").strip()
+        if not notes:
+            await message.answer(
+                "❌ ثبت یادداشت بررسی الزامی است. لطفاً نتیجه بررسی را ارسال کنید:",
+                reply_markup=get_admin_cancel_keyboard(),
+            )
+            return
+
+        data = await state.get_data()
+        escalation_id = data.get("resolve_escalation_id")
+        if not escalation_id:
+            await state.clear()
+            await message.answer("❌ اطلاعات پرونده در وضعیت فعلی یافت نشد.")
+            return
+
+        detail, audit_id = await admin_service.update_escalation_status(
+            message.from_user.id,
+            int(escalation_id),
+            new_status="RESOLVED",
+            resolution_notes=notes,
+        )
+        await state.clear()
+        await message.answer(
+            f"✅ پرونده تشدیدشده <code>#{detail.id}</code> بررسی و بسته شد "
+            f"(Audit <code>#{audit_id}</code>).\n\n"
+            + format_escalation_detail(detail, resolved_settings),
+            reply_markup=get_escalation_detail_keyboard(detail, actor.role),
+        )
+    except DOMAIN_ERRORS as err:
+        if isinstance(err, (AdminConflictError, AdminNotFoundError, AdminPermissionError)):
+            await state.clear()
+        await message.answer(f"❌ {html.escape(str(err))}")
+    except Exception as exc:
+        logger.error("Error resolving escalation: %s", type(exc).__name__)
         await state.clear()
         await message.answer(MSG_GENERIC_ERROR)
 
@@ -2351,6 +2664,24 @@ def get_admin_router() -> Router:
         handle_admin_report_resolve_callback, F.data.startswith(CB_ADM_REP_RESOLVE_PREFIX)
     )
     router.message.register(handle_admin_report_notes_input, AdminSG.waiting_for_report_notes)
+
+    # Escalations queue, inspect & review
+    router.callback_query.register(
+        handle_admin_escalation_queue_callback, F.data.startswith(CB_ADM_ESC_QUEUE_PREFIX)
+    )
+    router.callback_query.register(
+        handle_admin_escalation_open_callback, F.data.startswith(CB_ADM_ESC_OPEN_PREFIX)
+    )
+    router.callback_query.register(
+        handle_admin_escalation_claim_callback, F.data.startswith(CB_ADM_ESC_CLAIM_PREFIX)
+    )
+    router.callback_query.register(
+        handle_admin_escalation_resolve_start_callback,
+        F.data.startswith(CB_ADM_ESC_RESOLVE_PREFIX),
+    )
+    router.message.register(
+        handle_admin_escalation_notes_input, AdminSG.waiting_for_escalation_notes
+    )
 
     # User lookup & inspection
     router.callback_query.register(handle_admin_user_lookup_prompt, F.data == CB_ADM_USER_LOOKUP)

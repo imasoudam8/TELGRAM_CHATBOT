@@ -4,7 +4,7 @@ import html
 import logging
 import uuid
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -13,6 +13,7 @@ from src.app.bot.handlers.common import (
     load_authorized_user,
     reply_with_auth_error,
 )
+from src.app.bot.keyboards.admin import get_escalation_alert_keyboard
 from src.app.bot.keyboards.moderation import (
     CB_REPORT_CANCEL,
     CB_REPORT_CAT_PREFIX,
@@ -25,8 +26,13 @@ from src.app.bot.keyboards.moderation import (
 from src.app.bot.states import ReportSG
 from src.app.config.settings import Settings, get_settings
 from src.app.infrastructure.database.session import DatabaseManager, get_database_manager
-from src.app.modules.moderation.schemas import MAX_REPORT_DESCRIPTION_LENGTH, REPORT_CATEGORIES
+from src.app.modules.moderation.schemas import (
+    MAX_REPORT_DESCRIPTION_LENGTH,
+    REPORT_CATEGORIES,
+    REPORT_ESCALATION_WINDOW_DAYS,
+)
 from src.app.modules.moderation.service import ReportService, validate_report_description
+from src.app.modules.notifications.service import NotificationService
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +174,7 @@ async def _finalize_report_submission(
     description: str | None,
     db_manager: DatabaseManager,
     settings: Settings,
+    bot: Bot | None = None,
 ) -> None:
     data = await state.get_data()
     category = data.get("category")
@@ -213,6 +220,41 @@ async def _finalize_report_submission(
         "🔍 این گزارش توسط تیم نظارت بررسی خواهد شد."
     )
 
+    if (
+        result.escalation_triggered
+        and result.escalation_id is not None
+        and result.escalation_admin_telegram_ids
+    ):
+        notifier = NotificationService()
+        alert_kb = get_escalation_alert_keyboard(result.escalation_id, result.reported_public_id)
+        alert_text = (
+            "🚨 <b>هشدار تشدید گزارش‌های تخلف — نیازمند بررسی دستی</b>\n\n"
+            f"📁 شماره پرونده تشدید: <code>#{result.escalation_id}</code>\n"
+            f"🎯 کاربر گزارش‌شده: <code>{html.escape(result.reported_public_id)}</code>\n"
+            f"👥 تعداد گزارش‌دهندگان یکتا در {REPORT_ESCALATION_WINDOW_DAYS} روز گذشته: "
+            f"<b>{result.distinct_reporters_30d} نفر</b>\n\n"
+            "⚠️ هیچ مسدودیت یا تعلیق خودکاری اعمال نشده است. "
+            "لطفاً پرونده را به صورت دستی بررسی و تعیین تکلیف نمایید."
+        )
+        resolved_bot = bot or target_message.bot
+        delivered_count = 0
+        if resolved_bot is not None:
+            for admin_tg_id in result.escalation_admin_telegram_ids:
+                sent = await notifier.send_safe_message(
+                    resolved_bot,
+                    admin_tg_id,
+                    alert_text,
+                    reply_markup=alert_kb,
+                )
+                if sent:
+                    delivered_count += 1
+        try:
+            await report_svc.record_escalation_alert_delivery(
+                result.escalation_id, recipient_count=delivered_count
+            )
+        except Exception as exc:
+            logger.error("Error recording escalation alert delivery: %s", type(exc).__name__)
+
 
 async def handle_report_description_input(
     message: Message,
@@ -252,6 +294,7 @@ async def handle_report_description_input(
             description=clean_desc,
             db_manager=resolved_db,
             settings=resolved_settings,
+            bot=message.bot,
         )
     except (ValueError, PermissionError, LookupError) as domain_err:
         await state.clear()
@@ -289,6 +332,7 @@ async def handle_report_skip_description_callback(
             description=None,
             db_manager=resolved_db,
             settings=resolved_settings,
+            bot=callback.bot,
         )
     except (ValueError, PermissionError, LookupError) as domain_err:
         await state.clear()

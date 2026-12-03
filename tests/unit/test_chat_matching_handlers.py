@@ -278,6 +278,7 @@ async def test_unauthorized_callback_is_rejected_and_answered(
 
     state = MagicMock()
     state.clear = AsyncMock()
+    state.update_data = AsyncMock()
 
     # Non-existent chat UUID block callback
     cb_blk = _make_callback(700001, f"{CB_CHAT_BLK_PREFIX}{uuid.uuid4().hex}")

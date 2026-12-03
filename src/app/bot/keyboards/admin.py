@@ -13,6 +13,8 @@ from src.app.modules.admin.schemas import (
     AdminAuditLogPageDTO,
     AdminRoleDTO,
     AdminUserDetailDTO,
+    ModerationEscalationDetailDTO,
+    ModerationEscalationPageDTO,
     ReportDetailDTO,
     ReportQueuePageDTO,
     SystemConfigItemDTO,
@@ -51,6 +53,10 @@ CB_ADM_AUDIT_PREFIX = "adm:audit:"
 CB_ADM_ROLE_PICK_PREFIX = "adm:rolepick:"
 CB_ADM_ROLE_REVOKE_PREFIX = "adm:rolerev:"
 CB_ADM_ROLE_CONFIRM_PREFIX = "adm:roleconf:"
+CB_ADM_ESC_QUEUE_PREFIX = "adm:escq:"
+CB_ADM_ESC_OPEN_PREFIX = "adm:escop:"
+CB_ADM_ESC_CLAIM_PREFIX = "adm:esccl:"
+CB_ADM_ESC_RESOLVE_PREFIX = "adm:escrv:"
 
 MOD_ACTION_CODES: dict[str, str] = {
     "WARN": "WARNING",
@@ -73,7 +79,13 @@ def get_admin_main_menu_keyboard(role: str) -> InlineKeyboardMarkup:
                 text="🔎 جستجوی کاربر (شناسه عمومی)",
                 callback_data=CB_ADM_USER_LOOKUP,
             ),
-        ]
+        ],
+        [
+            InlineKeyboardButton(
+                text="⚠️ پرونده‌های تشدیدشده (۵+ گزارش)",
+                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+            )
+        ],
     ]
 
     if role in MODERATOR_CONTROL_ROLES:
@@ -324,6 +336,16 @@ def get_user_inspection_keyboard(detail: AdminUserDetailDTO, role: str) -> Inlin
             ]
         )
 
+    if detail.active_escalation_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚠️ مشاهده پرونده تشدیدشده فعال",
+                    callback_data=f"{CB_ADM_ESC_OPEN_PREFIX}{detail.active_escalation_id}",
+                )
+            ]
+        )
+
     rows.append([InlineKeyboardButton(text="🏠 منوی ادمین", callback_data=CB_ADM_HOME)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -510,3 +532,135 @@ def get_role_pick_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="❌ انصراف", callback_data=CB_ADM_CANCEL)],
         ]
     )
+
+
+def get_escalation_alert_keyboard(
+    escalation_id: int,
+    reported_public_id: str,
+) -> InlineKeyboardMarkup:
+    """Inline buttons attached to moderator threshold alert notifications."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚠️ بررسی پرونده تشدیدشده",
+                    callback_data=f"{CB_ADM_ESC_OPEN_PREFIX}{escalation_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🔎 پرونده کاربر",
+                    callback_data=f"{CB_ADM_USER_VIEW_PREFIX}{reported_public_id}",
+                ),
+            ]
+        ]
+    )
+
+
+def get_escalation_queue_keyboard(page: ModerationEscalationPageDTO) -> InlineKeyboardMarkup:
+    """Paginated queue keyboard for 5+ distinct-reporter escalations."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in page.items:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"⚠️ #{item.id} | {item.reported_public_id} | "
+                        f"{item.distinct_reporter_count} گزارشگر"
+                    ),
+                    callback_data=f"{CB_ADM_ESC_OPEN_PREFIX}{item.id}",
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page.has_prev:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ قبلی",
+                callback_data=(
+                    f"{CB_ADM_ESC_QUEUE_PREFIX}{page.status_filter}:"
+                    f"{max(0, page.offset - page.limit)}"
+                ),
+            )
+        )
+    if page.has_next:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="بعدی ➡️",
+                callback_data=(
+                    f"{CB_ADM_ESC_QUEUE_PREFIX}{page.status_filter}:{page.offset + page.limit}"
+                ),
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🚨 باز",
+                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+            ),
+            InlineKeyboardButton(
+                text="👁 در حال بررسی",
+                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}UNDER_REVIEW:0",
+            ),
+            InlineKeyboardButton(
+                text="✅ حل‌شده",
+                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}RESOLVED:0",
+            ),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="🏠 منوی ادمین", callback_data=CB_ADM_HOME)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_escalation_detail_keyboard(
+    detail: ModerationEscalationDetailDTO,
+    role: str,
+) -> InlineKeyboardMarkup:
+    """Action keyboard for reviewing/resolving an escalated user case."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="🔎 مشاهده پرونده کاربر",
+                callback_data=f"{CB_ADM_USER_VIEW_PREFIX}{detail.reported_public_id}",
+            )
+        ]
+    ]
+    if detail.trigger_report_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📄 گزارش محرک #{detail.trigger_report_id}",
+                    callback_data=f"{CB_ADM_REP_OPEN_PREFIX}{detail.trigger_report_id}",
+                )
+            ]
+        )
+
+    if role in MODERATOR_CONTROL_ROLES and detail.status != "RESOLVED":
+        action_row: list[InlineKeyboardButton] = []
+        if detail.status == "OPEN":
+            action_row.append(
+                InlineKeyboardButton(
+                    text="👁 شروع بررسی",
+                    callback_data=f"{CB_ADM_ESC_CLAIM_PREFIX}{detail.id}",
+                )
+            )
+        action_row.append(
+            InlineKeyboardButton(
+                text="✅ ثبت نتیجه و بستن پرونده",
+                callback_data=f"{CB_ADM_ESC_RESOLVE_PREFIX}{detail.id}",
+            )
+        )
+        rows.append(action_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⚠️ بازگشت به صف تشدیدها",
+                callback_data=f"{CB_ADM_ESC_QUEUE_PREFIX}OPEN:0",
+            ),
+            InlineKeyboardButton(text="🏠 منوی ادمین", callback_data=CB_ADM_HOME),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)

@@ -22,11 +22,11 @@ def test_alembic_script_directory_discovery() -> None:
 
     head = script_dir.get_current_head()
     assert head is not None, "Alembic head revision is missing"
-    assert head == "1bd79760419b", f"Unexpected Alembic head revision: {head}"
+    assert head == "8f3c2d9a4e11", f"Unexpected Alembic head revision: {head}"
 
     revision_script = script_dir.get_revision(head)
     assert revision_script is not None
-    assert "replace_birth_date_with_age" in revision_script.doc
+    assert "add_report_uniqueness_and_moderation_escalations" in revision_script.doc
 
 
 def test_alembic_offline_sql_generation(tmp_path: Path) -> None:
@@ -46,6 +46,8 @@ def test_alembic_offline_sql_generation(tmp_path: Path) -> None:
     assert "CREATE TABLE user_profiles" in sql_content
     assert "CREATE TABLE chat_sessions" in sql_content
     assert "CREATE TABLE wallet_ledgers" in sql_content
+    assert "CREATE TABLE moderation_escalations" in sql_content
+    assert "uq_reports_active_pending_pair" in sql_content
     assert "CREATE TRIGGER trg_wallet_ledgers_append_only" in sql_content
     assert "CREATE TRIGGER trg_users_declaration_guard" in sql_content
     assert "CREATE TRIGGER trg_chat_messages_guard" in sql_content
@@ -117,6 +119,7 @@ async def test_live_postgres_alembic_migration_lifecycle(
                 "system_configurations",
                 "reports",
                 "moderation_actions",
+                "moderation_escalations",
                 "admin_users",
                 "admin_audit_logs",
                 "alembic_version",

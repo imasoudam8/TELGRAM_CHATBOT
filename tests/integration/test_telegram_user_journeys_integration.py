@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from src.app.bot.keyboards.admin import CB_ADM_HOME, CB_ADM_REP_QUEUE_PREFIX
 from src.app.bot.keyboards.chat import (
     BTN_END_CHAT,
+    CB_BLK_CONFIRM_PREFIX,
     CB_CHAT_BLK_PREFIX,
     CB_CHAT_END_PREFIX,
     CB_CONN_BLK_PREFIX,
@@ -31,6 +32,7 @@ from src.app.bot.keyboards.chat import (
     CB_DR_SENT,
     CB_MATCH_JOIN,
     CB_MATCH_LEAVE,
+    MSG_BLOCK_CONFIRM,
 )
 from src.app.bot.keyboards.discovery import (
     CB_DISC_BLK_PREFIX,
@@ -410,6 +412,9 @@ async def test_journey_c_discovery_filters_relaxable_pagination_lookup_and_rando
         await harness.send_text(tg_a, u_blk.public_id)
         assert "مسدودی" in harness.latest_text_for(tg_a)
         await harness.press_button(tg_a, callback_data=f"{CB_DISC_BLK_PREFIX}{u_blk.public_id}")
+        assert MSG_BLOCK_CONFIRM in harness.latest_text_for(tg_a)
+        _, disc_yes_cb = harness.find_button(tg_a, prefix=CB_BLK_CONFIRM_PREFIX)
+        await harness.press_button(tg_a, callback_data=disc_yes_cb)
         assert "مسدود شد" in harness.latest_text_for(tg_a)
 
         # Verify disc:open:<pid> directly works as well (regression test for detail keyboard)
@@ -846,15 +851,21 @@ async def test_journey_f_connections_blocking_reporting_and_admin_unauthorized(
         await harness.press_button(tg_b, callback_data=CB_REPORT_SKIP_DESC)
         assert "با موفقیت ثبت شد" in harness.latest_text_for(tg_b)
 
-        # Block User C while active chat is open
+        # Block User C while active chat is open (mandatory confirmation first)
         _, blk_chat_cb = harness.find_button(tg_a, prefix=CB_CHAT_BLK_PREFIX)
         await harness.press_button(tg_a, callback_data=blk_chat_cb)
+        assert MSG_BLOCK_CONFIRM in harness.latest_text_for(tg_a)
+        _, chat_yes_cb = harness.find_button(tg_a, prefix=CB_BLK_CONFIRM_PREFIX)
+        await harness.press_button(tg_a, callback_data=chat_yes_cb)
         assert "مسدود شد" in harness.latest_text_for(tg_a)
         assert "پایان یافت" in harness.latest_text_for(tg_c)
 
-        # Block User B from B's connection view (A & B)
+        # Block User B from B's connection view (mandatory confirmation first)
         await harness.press_button(tg_b, callback_data=f"{CB_CONN_OPEN_PREFIX}{ua.public_id}")
         await harness.press_button(tg_b, callback_data=f"{CB_CONN_BLK_PREFIX}{ua.public_id}")
+        assert MSG_BLOCK_CONFIRM in harness.latest_text_for(tg_b)
+        _, conn_yes_cb = harness.find_button(tg_b, prefix=CB_BLK_CONFIRM_PREFIX)
+        await harness.press_button(tg_b, callback_data=conn_yes_cb)
         assert "مسدود شد" in harness.latest_text_for(tg_b)
 
         # Blocking blocks future direct requests & removes connections

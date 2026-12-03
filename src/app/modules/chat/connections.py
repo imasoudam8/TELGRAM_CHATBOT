@@ -55,6 +55,24 @@ class BlockResult:
     blocker_telegram_id: int | None = None
 
 
+@dataclass(frozen=True)
+class BlockedUserItemDTO:
+    """Privacy-safe representation of a user blocked by the current user."""
+
+    public_id: str
+    display_name: str | None
+    blocked_at: datetime
+
+
+@dataclass(frozen=True)
+class UnblockResult:
+    """Outcome of a user-owned directional unblock operation."""
+
+    unblocked: bool
+    already_unblocked: bool
+    target_public_id: str
+
+
 async def ensure_bilateral_connections(
     session: AsyncSession,
     user_a_id: int,
@@ -367,3 +385,94 @@ class ConnectionAndBlockService:
             target_public_id=partner_public_id,
             reason=reason,
         )
+
+    async def validate_block_target(self, blocker_user_id: int, target_public_id: str) -> str:
+        """Verify target user exists and can be blocked by the acting user before confirmation."""
+        clean_pid = target_public_id.strip()
+        if not clean_pid:
+            raise ValueError("شناسه کاربر نامعتبر است.")
+
+        utc_now = now_utc()
+        async with self._db_manager.session() as session:
+            blocker = (
+                await session.execute(select(User).where(User.id == blocker_user_id))
+            ).scalar_one_or_none()
+            await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
+            if blocker is None or blocker.status != "ACTIVE":
+                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+
+            target = (
+                await session.execute(
+                    select(User).where(User.public_id == clean_pid, User.status != "DELETED")
+                )
+            ).scalar_one_or_none()
+            if target is None:
+                raise LookupError("کاربر مورد نظر یافت نشد.")
+            if target.id == blocker.id:
+                raise ValueError("امکان مسدود کردن خودتان وجود ندارد.")
+            return target.public_id
+
+    async def list_blocked_users(self, blocker_user_id: int) -> list[BlockedUserItemDTO]:
+        """List ONLY accounts explicitly blocked by the current user (never reverse blocks)."""
+        async with self._db_manager.session() as session:
+            stmt = (
+                select(UserBlock, User, UserProfile)
+                .join(User, User.id == UserBlock.blocked_id)
+                .outerjoin(UserProfile, UserProfile.user_id == User.id)
+                .where(
+                    UserBlock.blocker_id == blocker_user_id,
+                    User.status != "DELETED",
+                )
+                .order_by(UserBlock.created_at.desc(), UserBlock.blocked_id.desc())
+            )
+            rows = (await session.execute(stmt)).all()
+            return [
+                BlockedUserItemDTO(
+                    public_id=blocked_user.public_id,
+                    display_name=profile.display_name if profile is not None else None,
+                    blocked_at=blk.created_at,
+                )
+                for blk, blocked_user, profile in rows
+            ]
+
+    async def unblock_user(self, blocker_user_id: int, target_public_id: str) -> UnblockResult:
+        """Delete ONLY the acting user's directional block record against target_public_id.
+
+        Never removes any reverse UserBlock row created by the other user.
+        """
+        clean_pid = target_public_id.strip()
+        if not clean_pid:
+            raise ValueError("شناسه کاربر نامعتبر است.")
+
+        utc_now = now_utc()
+        async with self._db_manager.session() as session:
+            blocker = (
+                await session.execute(select(User).where(User.id == blocker_user_id))
+            ).scalar_one_or_none()
+            await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
+            if blocker is None or blocker.status != "ACTIVE":
+                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+
+            target = (
+                await session.execute(select(User).where(User.public_id == clean_pid))
+            ).scalar_one_or_none()
+            if target is None:
+                raise LookupError("کاربر مورد نظر یافت نشد.")
+            if target.id == blocker.id:
+                raise ValueError("شناسه نامعتبر است.")
+
+            res = await session.execute(
+                delete(UserBlock).where(
+                    UserBlock.blocker_id == blocker.id,
+                    UserBlock.blocked_id == target.id,
+                )
+            )
+            blocker.last_activity_at = utc_now
+            await session.flush()
+
+            removed = (res.rowcount or 0) > 0
+            return UnblockResult(
+                unblocked=removed,
+                already_unblocked=not removed,
+                target_public_id=target.public_id,
+            )

@@ -14,6 +14,7 @@ REPORT_CATEGORIES: dict[str, str] = {
 }
 
 REPORT_STATUSES = frozenset({"PENDING", "REVIEWED", "ACTIONED", "DISMISSED"})
+ESCALATION_STATUSES = frozenset({"OPEN", "UNDER_REVIEW", "RESOLVED"})
 MODERATION_ACTION_TYPES = frozenset(
     {"WARNING", "TEMPORARY_SUSPENSION", "PERMANENT_BAN", "CHAT_RESTRICTION"}
 )
@@ -21,6 +22,8 @@ MODERATION_ACTION_TYPES = frozenset(
 MAX_REPORT_DESCRIPTION_LENGTH = 500
 REPORT_COOLDOWN_MINUTES = 10
 REPORT_EVIDENCE_MESSAGE_LIMIT = 10
+REPORT_ESCALATION_THRESHOLD = 5
+REPORT_ESCALATION_WINDOW_DAYS = 30
 
 
 @dataclass(frozen=True)
@@ -34,3 +37,7 @@ class ReportSubmissionResult:
     chat_session_id: uuid.UUID | None
     evidence_holds_created: int
     created_at: datetime
+    escalation_triggered: bool = False
+    escalation_id: int | None = None
+    distinct_reporters_30d: int = 1
+    escalation_admin_telegram_ids: tuple[int, ...] = ()

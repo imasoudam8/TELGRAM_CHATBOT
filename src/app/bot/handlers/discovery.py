@@ -7,6 +7,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from src.app.bot.handlers.blocking import prompt_block_confirmation_for_user
 from src.app.bot.handlers.common import (
     MSG_GENERIC_ERROR,
     format_preferences_summary,
@@ -325,10 +326,11 @@ async def handle_discovery_send_request_callback(
 
 async def handle_discovery_block_callback(
     callback: CallbackQuery,
+    state: FSMContext,
     db_manager: DatabaseManager | None = None,
     settings: Settings | None = None,
 ) -> None:
-    """Block a user from discovery profile view."""
+    """Prompt for confirmation before blocking a user from discovery profile view."""
     if callback.from_user is None or not isinstance(callback.message, Message):
         await callback.answer()
         return
@@ -348,18 +350,20 @@ async def handle_discovery_block_callback(
             await reply_with_auth_error(callback, err or MSG_GENERIC_ERROR)
             return
 
-        await ConnectionAndBlockService(resolved_db).block_user(
-            user.id, target_pid, reason="DISCOVERY_BLOCK"
+        validated_pid = await ConnectionAndBlockService(resolved_db).validate_block_target(
+            user.id, target_pid
         )
-        await callback.answer("کاربر مسدود شد 🚫")
-        await callback.message.answer(
-            f"🚫 کاربر <code>{html.escape(target_pid)}</code> با موفقیت مسدود شد و "
-            "دیگر در جستجو و ارتباط‌ها نمایش داده نخواهد شد."
+        await callback.answer()
+        await prompt_block_confirmation_for_user(
+            callback.message,
+            state,
+            target_public_id=validated_pid,
+            reason="DISCOVERY_BLOCK",
         )
     except (ValueError, PermissionError, LookupError) as domain_err:
         await callback.answer(str(domain_err)[:180], show_alert=True)
     except Exception as exc:
-        logger.error("Error blocking user from discovery: %s", type(exc).__name__)
+        logger.error("Error preparing block confirmation from discovery: %s", type(exc).__name__)
         await callback.answer()
         await callback.message.answer(MSG_GENERIC_ERROR)
 

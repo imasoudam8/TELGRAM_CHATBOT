@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     text,
@@ -114,6 +115,28 @@ class Report(Base):
             "created_at",
             postgresql_where=text("status = 'PENDING'"),
         ),
+        Index(
+            "uq_reports_active_pending_pair",
+            "reporter_id",
+            "reported_user_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING'"),
+            sqlite_where=text("status = 'PENDING'"),
+        ),
+        Index(
+            "uq_reports_reporter_target_chat",
+            "reporter_id",
+            "reported_user_id",
+            "chat_session_id",
+            unique=True,
+            postgresql_where=text("chat_session_id IS NOT NULL"),
+            sqlite_where=text("chat_session_id IS NOT NULL"),
+        ),
+        Index(
+            "idx_reports_reported_window",
+            "reported_user_id",
+            "created_at",
+        ),
     )
 
 
@@ -172,4 +195,116 @@ class ModerationAction(Base):
             name="chk_moderation_actions_type_valid",
         ),
         Index("idx_moderation_actions_user", "user_id", "expires_at"),
+    )
+
+
+class ModerationEscalation(Base):
+    """Auditable escalation triggered when >=5 distinct reporters report a user within 30 days."""
+
+    __tablename__ = "moderation_escalations"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        autoincrement=True,
+    )
+    reported_user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    trigger_report_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("reports.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    distinct_reporter_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+    window_days: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("30"),
+    )
+    window_start_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    window_end_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        server_default=text("'OPEN'"),
+    )
+    alert_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    alert_recipient_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    reviewed_by_admin_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    resolution_notes: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+
+    # Relationships
+    reported_user: Mapped["User"] = relationship("User", foreign_keys=[reported_user_id])
+    trigger_report: Mapped["Report | None"] = relationship(
+        "Report", foreign_keys=[trigger_report_id]
+    )
+    reviewed_by_admin: Mapped["User | None"] = relationship(
+        "User", foreign_keys=[reviewed_by_admin_id]
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "distinct_reporter_count >= 5",
+            name="chk_moderation_escalations_threshold_min",
+        ),
+        CheckConstraint(
+            "window_days >= 1",
+            name="chk_moderation_escalations_window_days",
+        ),
+        CheckConstraint(
+            "alert_recipient_count >= 0",
+            name="chk_moderation_escalations_alert_count",
+        ),
+        CheckConstraint(
+            "status IN ('OPEN', 'UNDER_REVIEW', 'RESOLVED')",
+            name="chk_moderation_escalations_status_valid",
+        ),
+        Index(
+            "uq_moderation_escalations_active_target",
+            "reported_user_id",
+            unique=True,
+            postgresql_where=text("status IN ('OPEN', 'UNDER_REVIEW')"),
+            sqlite_where=text("status IN ('OPEN', 'UNDER_REVIEW')"),
+        ),
+        Index("idx_moderation_escalations_status_created", "status", "created_at"),
     )

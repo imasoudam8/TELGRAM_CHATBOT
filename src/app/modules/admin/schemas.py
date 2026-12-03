@@ -71,6 +71,8 @@ class AdminUserDetailDTO:
     reports_against_count: int
     reports_submitted_count: int
     recent_actions: tuple[AdminModerationSummaryDTO, ...]
+    distinct_reporters_30d: int = 0
+    active_escalation_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -232,4 +234,57 @@ class AdminRoleDTO:
     role: str
     is_active: bool
     assigned_by_public_id: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ModerationEscalationItemDTO:
+    """Summary entry for an escalated user awaiting or under admin review."""
+
+    id: int
+    reported_public_id: str
+    reported_account_status: str
+    distinct_reporter_count: int
+    window_days: int
+    status: str
+    trigger_report_id: int | None
+    alert_sent_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ModerationEscalationPageDTO:
+    """Paginated slice of threshold-triggered moderation escalations."""
+
+    items: tuple[ModerationEscalationItemDTO, ...]
+    total_count: int
+    offset: int
+    limit: int
+    has_prev: bool
+    has_next: bool
+    status_filter: str
+
+
+@dataclass(frozen=True)
+class ModerationEscalationDetailDTO:
+    """Full administrative inspection card for an escalated target user."""
+
+    id: int
+    reported_public_id: str
+    reported_account_status: str
+    reported_is_chat_restricted: bool
+    distinct_reporter_count: int
+    rolling_30d_distinct_reporters: int
+    window_days: int
+    window_start_at: datetime
+    window_end_at: datetime
+    status: str
+    trigger_report_id: int | None
+    alert_sent_at: datetime | None
+    alert_recipient_count: int
+    reviewed_by_public_id: str | None
+    reviewed_at: datetime | None
+    resolution_notes: str | None
+    recent_report_ids: tuple[int, ...]
+    created_at: datetime
     updated_at: datetime

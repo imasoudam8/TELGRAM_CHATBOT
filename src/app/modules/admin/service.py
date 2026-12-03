@@ -37,6 +37,9 @@ from src.app.modules.admin.schemas import (
     AdminValidationError,
     AdminWalletOpDTO,
     EvidenceHoldMetadataDTO,
+    ModerationEscalationDetailDTO,
+    ModerationEscalationItemDTO,
+    ModerationEscalationPageDTO,
     ModerationOutcomeDTO,
     ReportDetailDTO,
     ReportQueueItemDTO,
@@ -55,8 +58,13 @@ from src.app.modules.moderation.enforcement import (
     evaluate_user_restrictions_in_session,
     reconcile_user_suspension_in_session,
 )
-from src.app.modules.moderation.models import ModerationAction, Report
-from src.app.modules.moderation.schemas import MODERATION_ACTION_TYPES, REPORT_STATUSES
+from src.app.modules.moderation.models import ModerationAction, ModerationEscalation, Report
+from src.app.modules.moderation.schemas import (
+    ESCALATION_STATUSES,
+    MODERATION_ACTION_TYPES,
+    REPORT_ESCALATION_WINDOW_DAYS,
+    REPORT_STATUSES,
+)
 from src.app.modules.users.models import User, UserProfile
 from src.app.modules.wallet.models import WalletLedger
 from src.app.modules.wallet.schemas import TransactionHistoryPageDTO, WalletBalanceDTO
@@ -145,6 +153,25 @@ class AdminService:
                     )
                 ).scalar_one()
             )
+            window_cutoff = utc_now - timedelta(days=REPORT_ESCALATION_WINDOW_DAYS)
+            distinct_reporters_30d = int(
+                (
+                    await session.execute(
+                        select(func.count(func.distinct(Report.reporter_id))).where(
+                            Report.reported_user_id == target.id,
+                            Report.created_at >= window_cutoff,
+                        )
+                    )
+                ).scalar_one()
+            )
+            active_escalation_id = (
+                await session.execute(
+                    select(ModerationEscalation.id).where(
+                        ModerationEscalation.reported_user_id == target.id,
+                        ModerationEscalation.status.in_(("OPEN", "UNDER_REVIEW")),
+                    )
+                )
+            ).scalar_one_or_none()
             recent_actions_rows = (
                 (
                     await session.execute(
@@ -198,6 +225,8 @@ class AdminService:
                     )
                     for act in recent_actions_rows
                 ),
+                distinct_reporters_30d=distinct_reporters_30d,
+                active_escalation_id=active_escalation_id,
             )
 
     # -------------------------------------------------------------------------
@@ -1645,3 +1674,270 @@ class AdminService:
                 has_prev=safe_offset > 0,
                 has_next=(safe_offset + len(items)) < total_count,
             )
+
+    # -------------------------------------------------------------------------
+    # Moderation Threshold Escalations Queue & Manual Review
+    # -------------------------------------------------------------------------
+    async def list_escalations(
+        self,
+        actor_telegram_id: int,
+        *,
+        status_filter: str = "OPEN",
+        offset: int = 0,
+        limit: int = 5,
+    ) -> ModerationEscalationPageDTO:
+        """Return paginated threshold escalations for authorized staff."""
+        norm_status = status_filter.strip().upper()
+        if norm_status != "ALL" and norm_status not in ESCALATION_STATUSES:
+            raise AdminValidationError("فیلتر وضعیت پرونده تشدیدشده نامعتبر است.")
+
+        safe_offset = max(0, offset)
+        safe_limit = max(1, min(limit, 20))
+
+        async with self._db_manager.session() as session:
+            await require_admin_actor_in_session(
+                session,
+                allowed_roles=REPORT_VIEW_ROLES,
+                actor_telegram_id=actor_telegram_id,
+            )
+
+            count_stmt = select(func.count(ModerationEscalation.id))
+            list_stmt = select(ModerationEscalation)
+            if norm_status != "ALL":
+                count_stmt = count_stmt.where(ModerationEscalation.status == norm_status)
+                list_stmt = list_stmt.where(ModerationEscalation.status == norm_status)
+
+            total_count = int((await session.execute(count_stmt)).scalar_one())
+            rows = (
+                (
+                    await session.execute(
+                        list_stmt.order_by(
+                            ModerationEscalation.created_at.desc(),
+                            ModerationEscalation.id.desc(),
+                        )
+                        .offset(safe_offset)
+                        .limit(safe_limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+            user_ids = {row.reported_user_id for row in rows}
+            users_map: dict[int, User] = {}
+            if user_ids:
+                u_rows = (
+                    (await session.execute(select(User).where(User.id.in_(list(user_ids)))))
+                    .scalars()
+                    .all()
+                )
+                users_map = {u.id: u for u in u_rows}
+
+            items = tuple(
+                ModerationEscalationItemDTO(
+                    id=row.id,
+                    reported_public_id=(
+                        users_map[row.reported_user_id].public_id
+                        if row.reported_user_id in users_map
+                        else "usr_unknown"
+                    ),
+                    reported_account_status=(
+                        users_map[row.reported_user_id].status
+                        if row.reported_user_id in users_map
+                        else "UNKNOWN"
+                    ),
+                    distinct_reporter_count=row.distinct_reporter_count,
+                    window_days=row.window_days,
+                    status=row.status,
+                    trigger_report_id=row.trigger_report_id,
+                    alert_sent_at=as_utc(row.alert_sent_at) if row.alert_sent_at else None,
+                    created_at=as_utc(row.created_at),
+                )
+                for row in rows
+            )
+
+            return ModerationEscalationPageDTO(
+                items=items,
+                total_count=total_count,
+                offset=safe_offset,
+                limit=safe_limit,
+                has_prev=safe_offset > 0,
+                has_next=(safe_offset + len(items)) < total_count,
+                status_filter=norm_status,
+            )
+
+    async def get_escalation_detail(
+        self,
+        actor_telegram_id: int,
+        escalation_id: int,
+    ) -> ModerationEscalationDetailDTO:
+        """Inspect full escalation metadata without leaking reporter private identifiers."""
+        utc_now = now_utc()
+        async with self._db_manager.session() as session:
+            await require_admin_actor_in_session(
+                session,
+                allowed_roles=REPORT_VIEW_ROLES,
+                actor_telegram_id=actor_telegram_id,
+            )
+            return await self._build_escalation_detail_in_session(
+                session, escalation_id, utc_now=utc_now
+            )
+
+    async def update_escalation_status(
+        self,
+        actor_telegram_id: int,
+        escalation_id: int,
+        *,
+        new_status: str,
+        resolution_notes: str | None = None,
+    ) -> tuple[ModerationEscalationDetailDTO, int]:
+        """Claim (UNDER_REVIEW) or resolve (RESOLVED) an escalated user case with audit log."""
+        norm_status = new_status.strip().upper()
+        if norm_status not in {"UNDER_REVIEW", "RESOLVED"}:
+            raise AdminValidationError("وضعیت مجاز فقط UNDER_REVIEW یا RESOLVED است.")
+
+        clean_notes = resolution_notes.strip() if resolution_notes else ""
+        if norm_status == "RESOLVED" and not clean_notes:
+            raise AdminValidationError("ثبت یادداشت یا نتیجه بررسی برای بستن پرونده الزامی است.")
+        if norm_status == "UNDER_REVIEW" and not clean_notes:
+            clean_notes = "شروع بررسی دستی پرونده توسط ناظر"
+
+        utc_now = now_utc()
+        async with self._db_manager.session() as session:
+            actor = await require_admin_actor_in_session(
+                session,
+                allowed_roles=MODERATOR_CONTROL_ROLES,
+                actor_telegram_id=actor_telegram_id,
+            )
+
+            esc = (
+                await session.execute(
+                    select(ModerationEscalation)
+                    .where(ModerationEscalation.id == escalation_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if esc is None:
+                raise AdminNotFoundError("پرونده تشدیدشده مورد نظر یافت نشد.")
+            if esc.status == "RESOLVED":
+                raise AdminConflictError("این پرونده قبلاً بررسی و بسته شده است.")
+            if esc.status == "UNDER_REVIEW" and norm_status == "UNDER_REVIEW":
+                raise AdminConflictError("این پرونده هم‌اکنون در حال بررسی است.")
+
+            payload_before = {
+                "status": esc.status,
+                "reviewed_by_admin_id": esc.reviewed_by_admin_id,
+                "resolution_notes": esc.resolution_notes,
+            }
+            esc.status = norm_status
+            esc.reviewed_by_admin_id = actor.user_id
+            if norm_status == "RESOLVED":
+                esc.reviewed_at = utc_now
+                esc.resolution_notes = clean_notes
+            elif not esc.resolution_notes:
+                esc.resolution_notes = clean_notes
+            esc.updated_at = utc_now
+            await session.flush()
+
+            audit_entry = await record_audit_log_in_session(
+                session,
+                admin_user_id=actor.user_id,
+                action=f"ESCALATION_{norm_status}",
+                target_type="MODERATION_ESCALATION",
+                target_id=str(esc.id),
+                payload_before=payload_before,
+                payload_after={
+                    "status": esc.status,
+                    "reviewed_by_admin_id": actor.user_id,
+                    "resolution_notes": esc.resolution_notes,
+                },
+                reason=clean_notes,
+                utc_now=utc_now,
+            )
+            detail = await self._build_escalation_detail_in_session(
+                session, esc.id, utc_now=utc_now
+            )
+            return detail, audit_entry.id
+
+    async def _build_escalation_detail_in_session(
+        self,
+        session: AsyncSession,
+        escalation_id: int,
+        *,
+        utc_now: datetime,
+    ) -> ModerationEscalationDetailDTO:
+        esc = (
+            await session.execute(
+                select(ModerationEscalation).where(ModerationEscalation.id == escalation_id)
+            )
+        ).scalar_one_or_none()
+        if esc is None:
+            raise AdminNotFoundError("پرونده تشدیدشده مورد نظر یافت نشد.")
+
+        user_ids = [esc.reported_user_id]
+        if esc.reviewed_by_admin_id is not None:
+            user_ids.append(esc.reviewed_by_admin_id)
+        users_rows = (
+            (await session.execute(select(User).where(User.id.in_(user_ids)))).scalars().all()
+        )
+        users_map = {u.id: u for u in users_rows}
+        reported = users_map.get(esc.reported_user_id)
+        reviewer = users_map.get(esc.reviewed_by_admin_id) if esc.reviewed_by_admin_id else None
+
+        if reported is not None:
+            restr = await evaluate_user_restrictions_in_session(session, reported, utc_now=utc_now)
+            reported_status = reported.status
+            reported_restricted = restr.is_chat_restricted
+        else:
+            reported_status = "UNKNOWN"
+            reported_restricted = False
+
+        rolling_cutoff = utc_now - timedelta(days=esc.window_days)
+        rolling_30d_distinct = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(Report.reporter_id))).where(
+                        Report.reported_user_id == esc.reported_user_id,
+                        Report.created_at >= rolling_cutoff,
+                    )
+                )
+            ).scalar_one()
+        )
+        recent_report_ids = tuple(
+            int(rid)
+            for rid in (
+                await session.execute(
+                    select(Report.id)
+                    .where(
+                        Report.reported_user_id == esc.reported_user_id,
+                        Report.created_at >= rolling_cutoff,
+                    )
+                    .order_by(desc(Report.created_at), desc(Report.id))
+                    .limit(10)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        return ModerationEscalationDetailDTO(
+            id=esc.id,
+            reported_public_id=reported.public_id if reported else "usr_unknown",
+            reported_account_status=reported_status,
+            reported_is_chat_restricted=reported_restricted,
+            distinct_reporter_count=esc.distinct_reporter_count,
+            rolling_30d_distinct_reporters=rolling_30d_distinct,
+            window_days=esc.window_days,
+            window_start_at=as_utc(esc.window_start_at),
+            window_end_at=as_utc(esc.window_end_at),
+            status=esc.status,
+            trigger_report_id=esc.trigger_report_id,
+            alert_sent_at=as_utc(esc.alert_sent_at) if esc.alert_sent_at else None,
+            alert_recipient_count=esc.alert_recipient_count,
+            reviewed_by_public_id=reviewer.public_id if reviewer else None,
+            reviewed_at=as_utc(esc.reviewed_at) if esc.reviewed_at else None,
+            resolution_notes=esc.resolution_notes,
+            recent_report_ids=recent_report_ids,
+            created_at=as_utc(esc.created_at),
+            updated_at=as_utc(esc.updated_at),
+        )

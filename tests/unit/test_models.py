@@ -23,6 +23,7 @@ from src.app.infrastructure.database.models import (
     DirectRequest,
     MessageEvidenceHold,
     ModerationAction,
+    ModerationEscalation,
     Report,
     SystemConfiguration,
     User,
@@ -37,7 +38,7 @@ from src.app.infrastructure.database.models import (
 
 
 def test_metadata_registry_contains_all_entities() -> None:
-    """Verify that all 18 specified domain entities are correctly registered in Base.metadata."""
+    """Verify that all specified domain entities are correctly registered in Base.metadata."""
     table_names = set(Base.metadata.tables.keys())
     expected_tables = {
         "users",
@@ -56,6 +57,7 @@ def test_metadata_registry_contains_all_entities() -> None:
         "system_configurations",
         "reports",
         "moderation_actions",
+        "moderation_escalations",
         "admin_users",
         "admin_audit_logs",
     }
@@ -81,6 +83,7 @@ def test_model_mapper_configurations() -> None:
         inspect(SystemConfiguration),
         inspect(Report),
         inspect(ModerationAction),
+        inspect(ModerationEscalation),
         inspect(AdminUser),
         inspect(AdminAuditLog),
     ]

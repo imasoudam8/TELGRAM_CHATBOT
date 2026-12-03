@@ -10,6 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from src.app.bot.filters.active_chat import ActiveChatFilter
+from src.app.bot.handlers.blocking import prompt_block_confirmation_for_chat
 from src.app.bot.handlers.common import (
     MSG_GENERIC_ERROR,
     load_authorized_user,
@@ -25,7 +26,6 @@ from src.app.bot.keyboards.chat import (
 from src.app.bot.keyboards.onboarding import MAIN_MENU_BUTTONS, get_main_menu_keyboard
 from src.app.config.settings import Settings, get_settings
 from src.app.infrastructure.database.session import DatabaseManager, get_database_manager
-from src.app.modules.chat.connections import ConnectionAndBlockService
 from src.app.modules.chat.session_service import (
     VIDEO_SIZE_LIMIT_BYTES,
     ActiveChatInfo,
@@ -242,7 +242,7 @@ async def handle_block_partner_message(
     db_manager: DatabaseManager | None = None,
     settings: Settings | None = None,
 ) -> None:
-    """Block current active chat partner via reply button and terminate chat."""
+    """Prompt for confirmation before blocking current active chat partner via reply button."""
     if message.from_user is None:
         return
 
@@ -262,22 +262,14 @@ async def handle_block_partner_message(
             await message.answer("گفتگوی فعالی یافت نشد.", reply_markup=get_main_menu_keyboard())
             return
 
-        blk_result = await ConnectionAndBlockService(
-            resolved_db, resolved_settings
-        ).block_active_chat_partner(user.id, resolved_chat.chat_id)
-        await message.answer(
-            "🚫 مخاطب مسدود شد و گفتگو بلافاصله پایان یافت.",
-            reply_markup=get_main_menu_keyboard(),
+        await prompt_block_confirmation_for_chat(
+            message,
+            state,
+            chat_id=resolved_chat.chat_id,
+            reason="CHAT_BLOCK",
         )
-        if blk_result.terminated_partner_telegram_id:
-            await NotificationService().send_safe_message(
-                message.bot,
-                blk_result.terminated_partner_telegram_id,
-                "⚠️ گفتگوی فعال شما پایان یافت.",
-                reply_markup=get_main_menu_keyboard(),
-            )
     except Exception as exc:
-        logger.error("Error blocking partner from chat message: %s", type(exc).__name__)
+        logger.error("Error preparing block confirmation from chat message: %s", type(exc).__name__)
         await message.answer(MSG_GENERIC_ERROR)
 
 
@@ -287,7 +279,7 @@ async def handle_block_partner_callback(
     db_manager: DatabaseManager | None = None,
     settings: Settings | None = None,
 ) -> None:
-    """Block active chat partner via session-scoped inline button."""
+    """Prompt for confirmation before blocking active chat partner via inline button."""
     if callback.from_user is None or not isinstance(callback.message, Message):
         await callback.answer()
         return
@@ -309,30 +301,20 @@ async def handle_block_partner_callback(
             await callback.answer()
             return
 
-        blk_result = await ConnectionAndBlockService(
-            resolved_db, resolved_settings
-        ).block_active_chat_partner(user.id, chat_id)
-        try:
-            await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        resolved_chat = await ChatService(resolved_db).get_active_chat_by_user_id(user.id)
+        if resolved_chat is None or resolved_chat.chat_id != chat_id:
+            await callback.answer("این گفتگو دیگر فعال نیست.", show_alert=True)
+            return
 
-        await callback.answer("کاربر مسدود شد.")
-        await callback.message.answer(
-            "🚫 مخاطب مسدود شد و گفتگو بلافاصله پایان یافت.",
-            reply_markup=get_main_menu_keyboard(),
+        await callback.answer()
+        await prompt_block_confirmation_for_chat(
+            callback.message,
+            state,
+            chat_id=chat_id,
+            reason="CHAT_BLOCK",
         )
-        if blk_result.terminated_partner_telegram_id:
-            await NotificationService().send_safe_message(
-                callback.bot,
-                blk_result.terminated_partner_telegram_id,
-                "⚠️ گفتگوی فعال شما پایان یافت.",
-                reply_markup=get_main_menu_keyboard(),
-            )
-    except LookupError:
-        await callback.answer("این گفتگو دیگر فعال نیست.", show_alert=True)
     except Exception as exc:
-        logger.error("Error blocking partner via callback: %s", type(exc).__name__)
+        logger.error("Error preparing block confirmation via callback: %s", type(exc).__name__)
         await callback.answer()
         await callback.message.answer(MSG_GENERIC_ERROR)
 

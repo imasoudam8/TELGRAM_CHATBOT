@@ -11,7 +11,7 @@ from src.app.modules.chat.models import (
     UserBlock,
     UserConnection,
 )
-from src.app.modules.moderation.models import ModerationAction, Report
+from src.app.modules.moderation.models import ModerationAction, ModerationEscalation, Report
 from src.app.modules.users.models import User, UserPreferences, UserProfile
 from src.app.modules.wallet.models import (
     Wallet,
@@ -29,6 +29,7 @@ __all__ = [
     "DirectRequest",
     "MessageEvidenceHold",
     "ModerationAction",
+    "ModerationEscalation",
     "Report",
     "SystemConfiguration",
     "User",

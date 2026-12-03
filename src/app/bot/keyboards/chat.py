@@ -13,7 +13,7 @@ from src.app.bot.keyboards.moderation import (
     CB_REPORT_START_CHAT_PREFIX,
     CB_REPORT_START_USER_PREFIX,
 )
-from src.app.modules.chat.connections import ConnectionItemDTO
+from src.app.modules.chat.connections import BlockedUserItemDTO, ConnectionItemDTO
 
 # Active chat reply keyboard buttons
 BTN_END_CHAT = "❌ پایان گفتگو"
@@ -42,6 +42,17 @@ CB_CONN_OPEN_PREFIX = "conn:open:"
 CB_CONN_REQ_PREFIX = "conn:req:"
 CB_CONN_REM_PREFIX = "conn:rem:"
 CB_CONN_BLK_PREFIX = "conn:blk:"
+
+# User-owned blocking confirmation & unblock management callbacks (<= 64 bytes)
+CB_BLK_CONFIRM_PREFIX = "blk:yes:"
+CB_BLK_CANCEL_PREFIX = "blk:no:"
+CB_BLK_LIST_PREFIX = "blk:list:"
+CB_BLK_UNBLK_PREFIX = "blk:un:"
+
+MSG_BLOCK_CONFIRM = "آیا مطمئن هستید که میخواهید این کاربر را مسدود کنید؟"
+BTN_BLOCK_CONFIRM_YES = "بله، مسدود کن"
+BTN_BLOCK_CONFIRM_NO = "خیر، انصراف"
+BTN_MANAGE_BLOCKED_USERS = "مدیریت کاربران مسدودشده"
 
 
 def get_active_chat_reply_keyboard() -> ReplyKeyboardMarkup:
@@ -189,6 +200,96 @@ def get_connections_list_keyboard(
     if nav_row:
         rows.append(nav_row)
 
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=BTN_MANAGE_BLOCKED_USERS,
+                callback_data=f"{CB_BLK_LIST_PREFIX}0",
+            )
+        ]
+    )
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_empty_connections_keyboard() -> InlineKeyboardMarkup:
+    """Keyboard shown under empty connections notice allowing access to blocked users."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_MANAGE_BLOCKED_USERS,
+                    callback_data=f"{CB_BLK_LIST_PREFIX}0",
+                )
+            ]
+        ]
+    )
+
+
+def get_block_confirmation_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Mandatory two-choice confirmation keyboard before blocking a user."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_BLOCK_CONFIRM_YES,
+                    callback_data=f"{CB_BLK_CONFIRM_PREFIX}{token}",
+                ),
+                InlineKeyboardButton(
+                    text=BTN_BLOCK_CONFIRM_NO,
+                    callback_data=f"{CB_BLK_CANCEL_PREFIX}{token}",
+                ),
+            ]
+        ]
+    )
+
+
+def get_blocked_users_list_keyboard(
+    blocked_users: list[BlockedUserItemDTO],
+    *,
+    offset: int = 0,
+    page_size: int = 5,
+) -> InlineKeyboardMarkup:
+    """Paginated inline list of users blocked by the acting user with unblock buttons."""
+    slice_items = blocked_users[offset : offset + page_size]
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in slice_items:
+        label = f"{item.display_name} ({item.public_id})" if item.display_name else item.public_id
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔓 رفع مسدودیت {label}",
+                    callback_data=f"{CB_BLK_UNBLK_PREFIX}{item.public_id}",
+                )
+            ]
+        )
+
+    nav_row: list[InlineKeyboardButton] = []
+    if offset > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ قبلی",
+                callback_data=f"{CB_BLK_LIST_PREFIX}{max(0, offset - page_size)}",
+            )
+        )
+    if offset + page_size < len(blocked_users):
+        nav_row.append(
+            InlineKeyboardButton(
+                text="بعدی ➡️",
+                callback_data=f"{CB_BLK_LIST_PREFIX}{offset + page_size}",
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔙 بازگشت به لیست ارتباط‌ها",
+                callback_data=f"{CB_CONN_LIST_PREFIX}0",
+            )
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

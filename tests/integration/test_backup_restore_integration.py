@@ -76,7 +76,7 @@ async def test_live_postgres_existing_upgrade_and_migration_readiness(
         command.upgrade(alembic_cfg, "head")
         ok_head, details_head = await verify_database_migrations_current(db)
         assert ok_head is True
-        assert details_head["applied_revisions"] == ["1bd79760419b"]
+        assert details_head["applied_revisions"] == ["8f3c2d9a4e11"]
 
         async with db.engine.connect() as conn:
             cnt = (
