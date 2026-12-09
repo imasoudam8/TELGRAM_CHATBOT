@@ -241,113 +241,121 @@ class ConnectionAndBlockService:
         clean_pid = target_public_id.strip()
         utc_now = now_utc()
 
+        error_to_raise: Exception | None = None
+        block_result: BlockResult | None = None
+
         async with self._db_manager.session() as session:
             blocker_res = await session.execute(select(User).where(User.id == blocker_user_id))
             blocker = blocker_res.scalar_one_or_none()
             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
             if blocker is None or blocker.status != "ACTIVE":
-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
-
-            target_res = await session.execute(
-                select(User).where(User.public_id == clean_pid, User.status != "DELETED")
-            )
-            target = target_res.scalar_one_or_none()
-            if target is None:
-                raise LookupError("کاربر مورد نظر یافت نشد.")
-            if target.id == blocker.id:
-                raise ValueError("امکان مسدود کردن خودتان وجود ندارد.")
-
-            existing_block_res = await session.execute(
-                select(UserBlock).where(
-                    UserBlock.blocker_id == blocker.id,
-                    UserBlock.blocked_id == target.id,
+                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
+            else:
+                target_res = await session.execute(
+                    select(User).where(User.public_id == clean_pid, User.status != "DELETED")
                 )
-            )
-            existing_block = existing_block_res.scalar_one_or_none()
-            already_blocked = existing_block is not None
-            if existing_block is None:
-                session.add(
-                    UserBlock(
-                        blocker_id=blocker.id,
-                        blocked_id=target.id,
-                        reason=reason[:100] if reason else None,
-                        created_at=utc_now,
+                target = target_res.scalar_one_or_none()
+                if target is None:
+                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
+                elif target.id == blocker.id:
+                    error_to_raise = ValueError("امکان مسدود کردن خودتان وجود ندارد.")
+                else:
+                    existing_block_res = await session.execute(
+                        select(UserBlock).where(
+                            UserBlock.blocker_id == blocker.id,
+                            UserBlock.blocked_id == target.id,
+                        )
                     )
-                )
-                await session.flush()
+                    existing_block = existing_block_res.scalar_one_or_none()
+                    already_blocked = existing_block is not None
+                    if existing_block is None:
+                        session.add(
+                            UserBlock(
+                                blocker_id=blocker.id,
+                                blocked_id=target.id,
+                                reason=reason[:100] if reason else None,
+                                created_at=utc_now,
+                            )
+                        )
+                        await session.flush()
 
-            # Cancel any pending direct requests in both directions
-            await session.execute(
-                update(DirectRequest)
-                .where(
-                    DirectRequest.status == "PENDING",
-                    or_(
-                        and_(
-                            DirectRequest.requester_id == blocker.id,
-                            DirectRequest.target_id == target.id,
-                        ),
-                        and_(
-                            DirectRequest.requester_id == target.id,
-                            DirectRequest.target_id == blocker.id,
-                        ),
-                    ),
-                )
-                .values(status="CANCELLED", responded_at=utc_now)
-            )
-
-            # Terminate any shared active chat immediately
-            terminated_chat_id: uuid.UUID | None = None
-            active_chat_res = await session.execute(
-                select(ChatSession)
-                .where(
-                    ChatSession.status == "ACTIVE",
-                    or_(
-                        and_(
-                            ChatSession.participant_one_id == blocker.id,
-                            ChatSession.participant_two_id == target.id,
-                        ),
-                        and_(
-                            ChatSession.participant_one_id == target.id,
-                            ChatSession.participant_two_id == blocker.id,
-                        ),
-                    ),
-                )
-                .with_for_update()
-            )
-            active_chat = active_chat_res.scalar_one_or_none()
-            if active_chat is not None:
-                active_chat.status = "ENDED"
-                active_chat.end_reason = "BLOCKED"
-                active_chat.ended_at = utc_now
-                terminated_chat_id = active_chat.id
-
-                await session.execute(
-                    delete(ActiveChatParticipant).where(
-                        ActiveChatParticipant.chat_id == active_chat.id
+                    # Cancel any pending direct requests in both directions
+                    await session.execute(
+                        update(DirectRequest)
+                        .where(
+                            DirectRequest.status == "PENDING",
+                            or_(
+                                and_(
+                                    DirectRequest.requester_id == blocker.id,
+                                    DirectRequest.target_id == target.id,
+                                ),
+                                and_(
+                                    DirectRequest.requester_id == target.id,
+                                    DirectRequest.target_id == blocker.id,
+                                ),
+                            ),
+                        )
+                        .values(status="CANCELLED", responded_at=utc_now)
                     )
-                )
-                if (
-                    active_chat.participant_one_sent_msg
-                    and active_chat.participant_two_sent_msg
-                    and not active_chat.is_charged
-                ):
-                    await ChatSettlementService(
-                        self._db_manager, self._settings
-                    ).settle_chat_in_session(session, active_chat, utc_now=utc_now)
 
-            blocker.last_activity_at = utc_now
-            await session.flush()
+                    # Terminate any shared active chat immediately
+                    terminated_chat_id: uuid.UUID | None = None
+                    active_chat_res = await session.execute(
+                        select(ChatSession)
+                        .where(
+                            ChatSession.status == "ACTIVE",
+                            or_(
+                                and_(
+                                    ChatSession.participant_one_id == blocker.id,
+                                    ChatSession.participant_two_id == target.id,
+                                ),
+                                and_(
+                                    ChatSession.participant_one_id == target.id,
+                                    ChatSession.participant_two_id == blocker.id,
+                                ),
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                    active_chat = active_chat_res.scalar_one_or_none()
+                    if active_chat is not None:
+                        active_chat.status = "ENDED"
+                        active_chat.end_reason = "BLOCKED"
+                        active_chat.ended_at = utc_now
+                        terminated_chat_id = active_chat.id
 
-            return BlockResult(
-                blocked=True,
-                already_blocked=already_blocked,
-                target_public_id=target.public_id,
-                terminated_chat_id=terminated_chat_id,
-                terminated_partner_telegram_id=(
-                    target.telegram_user_id if terminated_chat_id is not None else None
-                ),
-                blocker_telegram_id=blocker.telegram_user_id,
-            )
+                        await session.execute(
+                            delete(ActiveChatParticipant).where(
+                                ActiveChatParticipant.chat_id == active_chat.id
+                            )
+                        )
+                        if (
+                            active_chat.participant_one_sent_msg
+                            and active_chat.participant_two_sent_msg
+                            and not active_chat.is_charged
+                        ):
+                            await ChatSettlementService(
+                                self._db_manager, self._settings
+                            ).settle_chat_in_session(session, active_chat, utc_now=utc_now)
+
+                    blocker.last_activity_at = utc_now
+                    await session.flush()
+
+                    block_result = BlockResult(
+                        blocked=True,
+                        already_blocked=already_blocked,
+                        target_public_id=target.public_id,
+                        terminated_chat_id=terminated_chat_id,
+                        terminated_partner_telegram_id=(
+                            target.telegram_user_id if terminated_chat_id is not None else None
+                        ),
+                        blocker_telegram_id=blocker.telegram_user_id,
+                    )
+
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert block_result is not None
+        return block_result
 
     async def block_active_chat_partner(
         self,
@@ -393,24 +401,32 @@ class ConnectionAndBlockService:
             raise ValueError("شناسه کاربر نامعتبر است.")
 
         utc_now = now_utc()
+        error_to_raise: Exception | None = None
+        target_public_id_out: str | None = None
         async with self._db_manager.session() as session:
             blocker = (
                 await session.execute(select(User).where(User.id == blocker_user_id))
             ).scalar_one_or_none()
             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
             if blocker is None or blocker.status != "ACTIVE":
-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
+            else:
+                target = (
+                    await session.execute(
+                        select(User).where(User.public_id == clean_pid, User.status != "DELETED")
+                    )
+                ).scalar_one_or_none()
+                if target is None:
+                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
+                elif target.id == blocker.id:
+                    error_to_raise = ValueError("امکان مسدود کردن خودتان وجود ندارد.")
+                else:
+                    target_public_id_out = target.public_id
 
-            target = (
-                await session.execute(
-                    select(User).where(User.public_id == clean_pid, User.status != "DELETED")
-                )
-            ).scalar_one_or_none()
-            if target is None:
-                raise LookupError("کاربر مورد نظر یافت نشد.")
-            if target.id == blocker.id:
-                raise ValueError("امکان مسدود کردن خودتان وجود ندارد.")
-            return target.public_id
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert target_public_id_out is not None
+        return target_public_id_out
 
     async def list_blocked_users(self, blocker_user_id: int) -> list[BlockedUserItemDTO]:
         """List ONLY accounts explicitly blocked by the current user (never reverse blocks)."""
@@ -445,34 +461,41 @@ class ConnectionAndBlockService:
             raise ValueError("شناسه کاربر نامعتبر است.")
 
         utc_now = now_utc()
+        error_to_raise: Exception | None = None
+        unblock_result: UnblockResult | None = None
         async with self._db_manager.session() as session:
             blocker = (
                 await session.execute(select(User).where(User.id == blocker_user_id))
             ).scalar_one_or_none()
             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
             if blocker is None or blocker.status != "ACTIVE":
-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
+            else:
+                target = (
+                    await session.execute(select(User).where(User.public_id == clean_pid))
+                ).scalar_one_or_none()
+                if target is None:
+                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
+                elif target.id == blocker.id:
+                    error_to_raise = ValueError("شناسه نامعتبر است.")
+                else:
+                    res = await session.execute(
+                        delete(UserBlock).where(
+                            UserBlock.blocker_id == blocker.id,
+                            UserBlock.blocked_id == target.id,
+                        )
+                    )
+                    blocker.last_activity_at = utc_now
+                    await session.flush()
 
-            target = (
-                await session.execute(select(User).where(User.public_id == clean_pid))
-            ).scalar_one_or_none()
-            if target is None:
-                raise LookupError("کاربر مورد نظر یافت نشد.")
-            if target.id == blocker.id:
-                raise ValueError("شناسه نامعتبر است.")
+                    removed = (res.rowcount or 0) > 0
+                    unblock_result = UnblockResult(
+                        unblocked=removed,
+                        already_unblocked=not removed,
+                        target_public_id=target.public_id,
+                    )
 
-            res = await session.execute(
-                delete(UserBlock).where(
-                    UserBlock.blocker_id == blocker.id,
-                    UserBlock.blocked_id == target.id,
-                )
-            )
-            blocker.last_activity_at = utc_now
-            await session.flush()
-
-            removed = (res.rowcount or 0) > 0
-            return UnblockResult(
-                unblocked=removed,
-                already_unblocked=not removed,
-                target_public_id=target.public_id,
-            )
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert unblock_result is not None
+        return unblock_result

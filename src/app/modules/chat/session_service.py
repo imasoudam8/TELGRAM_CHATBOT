@@ -224,6 +224,9 @@ class ChatService:
         content_hash = hashlib.sha256(hash_source.encode("utf-8")).hexdigest()
         utc_now = now_utc()
 
+        error_to_raise: Exception | None = None
+        result: RelayMessageResult | None = None
+
         async with self._db_manager.session() as session:
             if norm_type == "VIDEO":
                 effective_video_limit = await get_effective_video_size_limit_in_session(session)
@@ -257,130 +260,157 @@ class ChatService:
                 )
             ).scalar_one_or_none()
             if chat is None or chat.status != "ACTIVE":
-                raise LookupError("این گفتگو دیگر فعال نیست.")
-
-            if sender_user_id == chat.participant_one_id:
-                recipient_id = chat.participant_two_id
-                sender_is_p1 = True
-            elif sender_user_id == chat.participant_two_id:
-                recipient_id = chat.participant_one_id
-                sender_is_p1 = False
+                await session.execute(
+                    delete(ActiveChatParticipant).where(
+                        ActiveChatParticipant.chat_id == part.chat_id
+                    )
+                )
+                await session.flush()
+                error_to_raise = LookupError("این گفتگو دیگر فعال نیست.")
             else:
-                raise PermissionError("شما عضو این گفتگو نیستید.")
+                if sender_user_id == chat.participant_one_id:
+                    recipient_id = chat.participant_two_id
+                    sender_is_p1 = True
+                elif sender_user_id == chat.participant_two_id:
+                    recipient_id = chat.participant_one_id
+                    sender_is_p1 = False
+                else:
+                    raise PermissionError("شما عضو این گفتگو نیستید.")
 
-            users_res = await session.execute(
-                select(User).where(User.id.in_([sender_user_id, recipient_id]))
-            )
-            users_map = {u.id: u for u in users_res.scalars().all()}
-            sender_user = users_map.get(sender_user_id)
-            recipient_user = users_map.get(recipient_id)
+                users_res = await session.execute(
+                    select(User).where(User.id.in_([sender_user_id, recipient_id]))
+                )
+                users_map = {u.id: u for u in users_res.scalars().all()}
+                sender_user = users_map.get(sender_user_id)
+                recipient_user = users_map.get(recipient_id)
 
-            if sender_user is not None:
-                await reconcile_user_suspension_in_session(session, sender_user, utc_now=utc_now)
-            if recipient_user is not None:
-                await reconcile_user_suspension_in_session(session, recipient_user, utc_now=utc_now)
+                if sender_user is not None:
+                    await reconcile_user_suspension_in_session(
+                        session, sender_user, utc_now=utc_now
+                    )
+                if recipient_user is not None:
+                    await reconcile_user_suspension_in_session(
+                        session, recipient_user, utc_now=utc_now
+                    )
 
-            sender_restricted = (
-                sender_user is not None
-                and await has_active_chat_restriction_in_session(
-                    session, sender_user.id, utc_now=utc_now
+                sender_restricted = (
+                    sender_user is not None
+                    and await has_active_chat_restriction_in_session(
+                        session, sender_user.id, utc_now=utc_now
+                    )
                 )
-            )
-            recipient_restricted = (
-                recipient_user is not None
-                and await has_active_chat_restriction_in_session(
-                    session, recipient_user.id, utc_now=utc_now
+                recipient_restricted = (
+                    recipient_user is not None
+                    and await has_active_chat_restriction_in_session(
+                        session, recipient_user.id, utc_now=utc_now
+                    )
                 )
-            )
 
-            if (
-                sender_user is None
-                or recipient_user is None
-                or sender_user.status != "ACTIVE"
-                or recipient_user.status != "ACTIVE"
-                or sender_restricted
-                or recipient_restricted
-            ):
-                chat.status = "ENDED"
-                chat.end_reason = (
-                    "REPORTED" if (sender_restricted or recipient_restricted) else "PARTNER_LEFT"
-                )
-                chat.ended_at = utc_now
-                await session.execute(
-                    delete(ActiveChatParticipant).where(ActiveChatParticipant.chat_id == chat.id)
-                )
                 if (
-                    chat.participant_one_sent_msg
-                    and chat.participant_two_sent_msg
-                    and not chat.is_charged
+                    sender_user is None
+                    or recipient_user is None
+                    or sender_user.status != "ACTIVE"
+                    or recipient_user.status != "ACTIVE"
+                    or sender_restricted
+                    or recipient_restricted
                 ):
-                    await ChatSettlementService(
-                        self._db_manager, self._settings
-                    ).settle_chat_in_session(session, chat, utc_now=utc_now)
-                await session.flush()
-                if sender_user is None or sender_user.status != "ACTIVE" or sender_restricted:
-                    raise PermissionError("دسترسی گفتگوی شما محدود شده است.")
-                raise RuntimeError("حساب کاربری طرف مقابل غیرفعال است و گفتگو پایان یافت.")
+                    chat.status = "ENDED"
+                    chat.end_reason = (
+                        "REPORTED"
+                        if (sender_restricted or recipient_restricted)
+                        else "PARTNER_LEFT"
+                    )
+                    chat.ended_at = utc_now
+                    await session.execute(
+                        delete(ActiveChatParticipant).where(
+                            ActiveChatParticipant.chat_id == chat.id
+                        )
+                    )
+                    if (
+                        chat.participant_one_sent_msg
+                        and chat.participant_two_sent_msg
+                        and not chat.is_charged
+                    ):
+                        await ChatSettlementService(
+                            self._db_manager, self._settings
+                        ).settle_chat_in_session(session, chat, utc_now=utc_now)
+                    await session.flush()
+                    if sender_user is None or sender_user.status != "ACTIVE" or sender_restricted:
+                        error_to_raise = PermissionError("دسترسی گفتگوی شما محدود شده است.")
+                    else:
+                        error_to_raise = RuntimeError(
+                            "حساب کاربری طرف مقابل غیرفعال است و گفتگو پایان یافت."
+                        )
+                elif await has_bidirectional_block(session, sender_user_id, recipient_id):
+                    chat.status = "ENDED"
+                    chat.end_reason = "BLOCKED"
+                    chat.ended_at = utc_now
+                    await session.execute(
+                        delete(ActiveChatParticipant).where(
+                            ActiveChatParticipant.chat_id == chat.id
+                        )
+                    )
+                    if (
+                        chat.participant_one_sent_msg
+                        and chat.participant_two_sent_msg
+                        and not chat.is_charged
+                    ):
+                        await ChatSettlementService(
+                            self._db_manager, self._settings
+                        ).settle_chat_in_session(session, chat, utc_now=utc_now)
+                    await session.flush()
+                    error_to_raise = PermissionError(
+                        "به دلیل مسدودسازی، این گفتگو پایان یافته است."
+                    )
+                else:
+                    msg_record = ChatMessage(
+                        chat_id=chat.id,
+                        sender_id=sender_user_id,
+                        recipient_id=recipient_id,
+                        message_type=norm_type,
+                        content_hash=content_hash,
+                        telegram_file_id=telegram_file_id,
+                        file_size_bytes=file_size_bytes,
+                        duration_seconds=duration_seconds,
+                        created_at=utc_now,
+                        expires_at=expires_at,
+                    )
+                    session.add(msg_record)
 
-            if await has_bidirectional_block(session, sender_user_id, recipient_id):
-                chat.status = "ENDED"
-                chat.end_reason = "BLOCKED"
-                chat.ended_at = utc_now
-                await session.execute(
-                    delete(ActiveChatParticipant).where(ActiveChatParticipant.chat_id == chat.id)
-                )
-                if (
-                    chat.participant_one_sent_msg
-                    and chat.participant_two_sent_msg
-                    and not chat.is_charged
-                ):
-                    await ChatSettlementService(
-                        self._db_manager, self._settings
-                    ).settle_chat_in_session(session, chat, utc_now=utc_now)
-                await session.flush()
-                raise PermissionError("به دلیل مسدودسازی، این گفتگو پایان یافته است.")
+                    sender_first_flag_set = False
+                    if sender_is_p1 and not chat.participant_one_sent_msg:
+                        chat.participant_one_sent_msg = True
+                        sender_first_flag_set = True
+                    elif not sender_is_p1 and not chat.participant_two_sent_msg:
+                        chat.participant_two_sent_msg = True
+                        sender_first_flag_set = True
 
-            msg_record = ChatMessage(
-                chat_id=chat.id,
-                sender_id=sender_user_id,
-                recipient_id=recipient_id,
-                message_type=norm_type,
-                content_hash=content_hash,
-                telegram_file_id=telegram_file_id,
-                file_size_bytes=file_size_bytes,
-                duration_seconds=duration_seconds,
-                created_at=utc_now,
-                expires_at=expires_at,
-            )
-            session.add(msg_record)
+                    both_sent = bool(
+                        chat.participant_one_sent_msg and chat.participant_two_sent_msg
+                    )
 
-            sender_first_flag_set = False
-            if sender_is_p1 and not chat.participant_one_sent_msg:
-                chat.participant_one_sent_msg = True
-                sender_first_flag_set = True
-            elif not sender_is_p1 and not chat.participant_two_sent_msg:
-                chat.participant_two_sent_msg = True
-                sender_first_flag_set = True
+                    # Settlement executes after Telegram delivery succeeds (or on chat end)
+                    sender_user.last_activity_at = utc_now
 
-            both_sent = bool(chat.participant_one_sent_msg and chat.participant_two_sent_msg)
+                    await session.flush()
+                    await session.refresh(msg_record)
 
-            # Settlement executes after Telegram delivery succeeds (or on chat end)
-            sender_user.last_activity_at = utc_now
+                    result = RelayMessageResult(
+                        message_id=msg_record.id,
+                        chat_id=chat.id,
+                        recipient_telegram_id=recipient_user.telegram_user_id,
+                        message_type=norm_type,
+                        text=text_content,
+                        telegram_file_id=telegram_file_id,
+                        caption=caption,
+                        sender_first_message_flag_set=sender_first_flag_set,
+                        both_participants_sent=both_sent,
+                    )
 
-            await session.flush()
-            await session.refresh(msg_record)
-
-            return RelayMessageResult(
-                message_id=msg_record.id,
-                chat_id=chat.id,
-                recipient_telegram_id=recipient_user.telegram_user_id,
-                message_type=norm_type,
-                text=text_content,
-                telegram_file_id=telegram_file_id,
-                caption=caption,
-                sender_first_message_flag_set=sender_first_flag_set,
-                both_participants_sent=both_sent,
-            )
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert result is not None
+        return result
 
     async def revert_first_message_flag(self, chat_id: uuid.UUID, sender_user_id: int) -> None:
         """Revert sender's first-message flag if Telegram delivery of that message failed."""

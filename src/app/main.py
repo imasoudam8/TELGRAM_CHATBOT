@@ -5,7 +5,7 @@ import contextlib
 import signal
 import sys
 
-from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
 from pydantic import ValidationError
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,7 +27,7 @@ async def run_app() -> None:
     # Step 1: Load and validate configuration
     try:
         settings = get_settings()
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         sys.stderr.write(f"Configuration error: Invalid or missing required settings:\n{exc}\n")
         sys.exit(1)
 
@@ -93,7 +93,7 @@ async def run_app() -> None:
             finally:
                 await polling_lock.release()
 
-    except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+    except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Application shutdown completed.")
     except PollingConflictError as exc:
         logger.critical(
@@ -109,7 +109,14 @@ async def run_app() -> None:
             extra={"error_category": "telegram_auth"},
         )
         sys.exit(1)
-    except (OSError, TimeoutError, SQLAlchemyError, RedisError, RuntimeError) as exc:
+    except (
+        OSError,
+        TimeoutError,
+        SQLAlchemyError,
+        RedisError,
+        RuntimeError,
+        TelegramAPIError,
+    ) as exc:
         logger.critical(
             "Infrastructure or startup readiness failure: %s",
             exc,
@@ -133,7 +140,7 @@ def main() -> None:
     """Synchronous process entrypoint."""
     try:
         asyncio.run(run_app())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass
 
 

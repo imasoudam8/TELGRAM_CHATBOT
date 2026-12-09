@@ -204,6 +204,8 @@ class ProfileService:
         new_value: str | int | None,
     ) -> UserProfile:
         """Update a specific field on the user's profile with validation."""
+        error_to_raise: Exception | None = None
+        updated_profile: UserProfile | None = None
         async with self._db_manager.session() as session:
             stmt = (
                 select(UserProfile, User)
@@ -218,27 +220,41 @@ class ProfileService:
             profile, user = row
             await reconcile_user_suspension_in_session(session, user)
             if user.status != "ACTIVE":
-                raise PermissionError("حساب کاربری شما غیرفعال یا تعلیق شده است.")
-
-            if field_name == "display_name":
-                profile.display_name = validate_display_name(str(new_value) if new_value else "")
-            elif field_name == "age":
-                profile.age = validate_age(new_value)
-            elif field_name == "gender":
-                profile.gender = validate_gender(str(new_value) if new_value else "")
-            elif field_name == "city":
-                profile.city = validate_city(str(new_value) if new_value is not None else None)
-            elif field_name == "bio":
-                profile.bio = validate_bio(str(new_value) if new_value is not None else None)
+                error_to_raise = PermissionError("حساب کاربری شما غیرفعال یا تعلیق شده است.")
             else:
-                raise ValueError(f"فیلد نامعتبر: {field_name}")
+                try:
+                    if field_name == "display_name":
+                        profile.display_name = validate_display_name(
+                            str(new_value) if new_value else ""
+                        )
+                    elif field_name == "age":
+                        profile.age = validate_age(new_value)
+                    elif field_name == "gender":
+                        profile.gender = validate_gender(str(new_value) if new_value else "")
+                    elif field_name == "city":
+                        profile.city = validate_city(
+                            str(new_value) if new_value is not None else None
+                        )
+                    elif field_name == "bio":
+                        profile.bio = validate_bio(
+                            str(new_value) if new_value is not None else None
+                        )
+                    else:
+                        raise ValueError(f"فیلد نامعتبر: {field_name}")
+                except ValueError as exc:
+                    error_to_raise = exc
+                else:
+                    profile.completion_status = compute_completion_status(
+                        profile.display_name, profile.age, profile.gender
+                    )
+                    profile.updated_at = now_utc()
 
-            profile.completion_status = compute_completion_status(
-                profile.display_name, profile.age, profile.gender
-            )
-            profile.updated_at = now_utc()
+                    await session.flush()
+                    await session.refresh(profile)
+                    logger.info("Updated profile %s field %s", profile.user_id, field_name)
+                    updated_profile = profile
 
-            await session.flush()
-            await session.refresh(profile)
-            logger.info("Updated profile %s field %s", profile.user_id, field_name)
-            return profile
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert updated_profile is not None
+        return updated_profile

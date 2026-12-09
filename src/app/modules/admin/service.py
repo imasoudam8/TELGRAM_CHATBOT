@@ -705,6 +705,8 @@ class AdminService:
             raise AdminValidationError("شناسه عمومی کاربر وارد نشده است.")
 
         utc_now = now_utc()
+        error_to_raise: Exception | None = None
+        outcome: ModerationOutcomeDTO | None = None
         async with self._db_manager.session() as session:
             actor = await require_admin_actor_in_session(
                 session,
@@ -728,64 +730,74 @@ class AdminService:
             )
 
             if target.status == "BANNED" and actor.role != ROLE_SUPER_ADMIN:
-                raise AdminPermissionError("رفع مسدودیت دائم فقط توسط سوپر ادمین امکان‌پذیر است.")
-
-            if target.status == "ACTIVE" and not restriction_before.is_chat_restricted:
-                raise AdminConflictError("این کاربر در حال حاضر هیچ محدودیت یا تعلیق فعالی ندارد.")
-
-            payload_before = {
-                "status": target.status,
-                "suspended_until": target.suspended_until,
-                "suspension_reason": target.suspension_reason,
-                "is_chat_restricted": restriction_before.is_chat_restricted,
-            }
-
-            target.status = "ACTIVE"
-            target.suspended_until = None
-            target.suspension_reason = None
-
-            # Expire active CHAT_RESTRICTION / TEMPORARY_SUSPENSION rows so enforcement lifts
-            await session.execute(
-                update(ModerationAction)
-                .where(
-                    ModerationAction.user_id == target.id,
-                    ModerationAction.action_type.in_(["CHAT_RESTRICTION", "TEMPORARY_SUSPENSION"]),
-                    or_(
-                        ModerationAction.expires_at.is_(None),
-                        ModerationAction.expires_at > utc_now,
-                    ),
+                error_to_raise = AdminPermissionError(
+                    "رفع مسدودیت دائم فقط توسط سوپر ادمین امکان‌پذیر است."
                 )
-                .values(expires_at=utc_now)
-            )
-            await session.flush()
+            elif target.status == "ACTIVE" and not restriction_before.is_chat_restricted:
+                error_to_raise = AdminConflictError(
+                    "این کاربر در حال حاضر هیچ محدودیت یا تعلیق فعالی ندارد."
+                )
+            else:
+                payload_before = {
+                    "status": target.status,
+                    "suspended_until": target.suspended_until,
+                    "suspension_reason": target.suspension_reason,
+                    "is_chat_restricted": restriction_before.is_chat_restricted,
+                }
 
-            audit_entry = await record_audit_log_in_session(
-                session,
-                admin_user_id=actor.user_id,
-                action="USER_RESTORE",
-                target_type="USER",
-                target_id=str(target.id),
-                payload_before=payload_before,
-                payload_after={
-                    "status": "ACTIVE",
-                    "suspended_until": None,
-                    "is_chat_restricted": False,
-                },
-                reason=clean_reason,
-                utc_now=utc_now,
-            )
+                target.status = "ACTIVE"
+                target.suspended_until = None
+                target.suspension_reason = None
 
-            return ModerationOutcomeDTO(
-                action_id=None,
-                action_type="RESTORE",
-                target_user_id=target.id,
-                target_public_id=target.public_id,
-                target_status="ACTIVE",
-                is_chat_restricted=False,
-                expires_at=None,
-                audit_log_id=audit_entry.id,
-                target_telegram_id=target.telegram_user_id,
-            )
+                # Expire active CHAT_RESTRICTION / TEMPORARY_SUSPENSION rows so enforcement lifts
+                await session.execute(
+                    update(ModerationAction)
+                    .where(
+                        ModerationAction.user_id == target.id,
+                        ModerationAction.action_type.in_(
+                            ["CHAT_RESTRICTION", "TEMPORARY_SUSPENSION"]
+                        ),
+                        or_(
+                            ModerationAction.expires_at.is_(None),
+                            ModerationAction.expires_at > utc_now,
+                        ),
+                    )
+                    .values(expires_at=utc_now)
+                )
+                await session.flush()
+
+                audit_entry = await record_audit_log_in_session(
+                    session,
+                    admin_user_id=actor.user_id,
+                    action="USER_RESTORE",
+                    target_type="USER",
+                    target_id=str(target.id),
+                    payload_before=payload_before,
+                    payload_after={
+                        "status": "ACTIVE",
+                        "suspended_until": None,
+                        "is_chat_restricted": False,
+                    },
+                    reason=clean_reason,
+                    utc_now=utc_now,
+                )
+
+                outcome = ModerationOutcomeDTO(
+                    action_id=None,
+                    action_type="RESTORE",
+                    target_user_id=target.id,
+                    target_public_id=target.public_id,
+                    target_status="ACTIVE",
+                    is_chat_restricted=False,
+                    expires_at=None,
+                    audit_log_id=audit_entry.id,
+                    target_telegram_id=target.telegram_user_id,
+                )
+
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert outcome is not None
+        return outcome
 
     async def _terminate_user_active_chat_in_session(
         self,

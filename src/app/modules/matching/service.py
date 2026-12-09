@@ -131,6 +131,10 @@ class RandomMatchService:
         utc_now = now_utc()
 
         # 1. Validate seeker eligibility, completed profile, and not in active chat
+        validation_error: PermissionError | None = None
+        should_remove_from_queue = False
+        already_in_chat = False
+
         async with self._db_manager.session() as session:
             seeker = (
                 await session.execute(
@@ -149,27 +153,35 @@ class RandomMatchService:
                 or seeker.profile is None
                 or seeker.profile.completion_status != "COMPLETED"
             ):
-                await self._queue_remove(user_id)
-                raise PermissionError(
+                should_remove_from_queue = True
+                validation_error = PermissionError(
                     "برای استفاده از گفتگوی تصادفی باید حساب فعال و پروفایل تکمیل‌شده داشته باشید."
                 )
-
-            if await has_active_chat_restriction_in_session(session, seeker.id, utc_now=utc_now):
-                await self._queue_remove(user_id)
-                raise PermissionError("دسترسی گفتگوی شما توسط تیم نظارت محدود شده است.")
-
-            in_chat = (
-                await session.execute(
-                    select(exists().where(ActiveChatParticipant.user_id == user_id))
+            elif await has_active_chat_restriction_in_session(session, seeker.id, utc_now=utc_now):
+                should_remove_from_queue = True
+                validation_error = PermissionError(
+                    "دسترسی گفتگوی شما توسط تیم نظارت محدود شده است."
                 )
-            ).scalar_one()
-            if in_chat:
-                await self._queue_remove(user_id)
-                return MatchResult(status="ALREADY_IN_CHAT")
+            else:
+                in_chat = (
+                    await session.execute(
+                        select(exists().where(ActiveChatParticipant.user_id == user_id))
+                    )
+                ).scalar_one()
+                if in_chat:
+                    should_remove_from_queue = True
+                    already_in_chat = True
+                else:
+                    seeker.last_activity_at = utc_now
+                    seeker_dto = _user_to_public_dto(seeker)
+                    seeker_prefs = preferences_model_to_dto(seeker.id, seeker.preferences)
 
-            seeker.last_activity_at = utc_now
-            seeker_dto = _user_to_public_dto(seeker)
-            seeker_prefs = preferences_model_to_dto(seeker.id, seeker.preferences)
+        if should_remove_from_queue:
+            await self._queue_remove(user_id)
+        if validation_error is not None:
+            raise validation_error
+        if already_in_chat:
+            return MatchResult(status="ALREADY_IN_CHAT")
 
         # 2. Fetch candidate queue entries (FIFO ordered)
         now_ts = time.time()
@@ -350,6 +362,8 @@ class RandomMatchService:
         first_id = min(seeker_id, partner_id)
         second_id = max(seeker_id, partner_id)
 
+        error_to_raise: Exception | None = None
+        remove_seeker_from_queue = False
         try:
             async with self._db_manager.session() as session:
                 users_res = await session.execute(
@@ -382,95 +396,103 @@ class RandomMatchService:
                 if await has_active_chat_restriction_in_session(
                     session, seeker.id, utc_now=utc_now
                 ):
-                    await self._queue_remove(seeker.id)
-                    raise PermissionError("دسترسی گفتگوی شما توسط تیم نظارت محدود شده است.")
-
-                if await has_active_chat_restriction_in_session(
+                    remove_seeker_from_queue = True
+                    error_to_raise = PermissionError(
+                        "دسترسی گفتگوی شما توسط تیم نظارت محدود شده است."
+                    )
+                elif await has_active_chat_restriction_in_session(
                     session, partner.id, utc_now=utc_now
                 ):
                     await self._queue_remove(partner.id)
                     return None
-
-                if await has_bidirectional_block(session, seeker.id, partner.id):
+                elif await has_bidirectional_block(session, seeker.id, partner.id):
                     return None
-
-                active_rows = set(
-                    (
-                        await session.execute(
-                            select(ActiveChatParticipant.user_id).where(
-                                ActiveChatParticipant.user_id.in_([seeker.id, partner.id])
+                else:
+                    active_rows = set(
+                        (
+                            await session.execute(
+                                select(ActiveChatParticipant.user_id).where(
+                                    ActiveChatParticipant.user_id.in_([seeker.id, partner.id])
+                                )
                             )
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
-                if seeker.id in active_rows:
-                    return MatchResult(status="ALREADY_IN_CHAT")
-                if partner.id in active_rows:
-                    await self._queue_remove(partner.id)
-                    return None
+                    if seeker.id in active_rows:
+                        return MatchResult(status="ALREADY_IN_CHAT")
+                    if partner.id in active_rows:
+                        await self._queue_remove(partner.id)
+                        return None
 
-                # Re-verify mutual compatibility under lock
-                seeker_dto = _user_to_public_dto(seeker)
-                partner_dto = _user_to_public_dto(partner)
-                partner_prefs_obj = (
-                    await session.execute(
-                        select(UserPreferences).where(UserPreferences.user_id == partner.id)
+                if error_to_raise is None:
+                    # Re-verify mutual compatibility under lock
+                    seeker_dto = _user_to_public_dto(seeker)
+                    partner_dto = _user_to_public_dto(partner)
+                    partner_prefs_obj = (
+                        await session.execute(
+                            select(UserPreferences).where(UserPreferences.user_id == partner.id)
+                        )
+                    ).scalar_one_or_none()
+                    partner_prefs = preferences_model_to_dto(partner.id, partner_prefs_obj)
+
+                    if not is_mutual_match(
+                        seeker_prefs,
+                        seeker_dto,
+                        partner_prefs,
+                        partner_dto,
+                        allow_relaxed=used_relaxed,
+                        now_ts=utc_now,
+                    ):
+                        return None
+
+                    chat_id = uuid.uuid4()
+                    chat_session = ChatSession(
+                        id=chat_id,
+                        chat_type="RANDOM",
+                        direct_request_id=None,
+                        direct_request_status=None,
+                        participant_one_id=partner.id,
+                        participant_two_id=seeker.id,
+                        status="ACTIVE",
+                        participant_one_sent_msg=False,
+                        participant_two_sent_msg=False,
+                        is_charged=False,
+                        created_at=utc_now,
+                        started_at=utc_now,
                     )
-                ).scalar_one_or_none()
-                partner_prefs = preferences_model_to_dto(partner.id, partner_prefs_obj)
+                    session.add(chat_session)
+                    await session.flush()
 
-                if not is_mutual_match(
-                    seeker_prefs,
-                    seeker_dto,
-                    partner_prefs,
-                    partner_dto,
-                    allow_relaxed=used_relaxed,
-                    now_ts=utc_now,
-                ):
-                    return None
+                    session.add_all(
+                        [
+                            ActiveChatParticipant(
+                                user_id=partner.id, chat_id=chat_id, joined_at=utc_now
+                            ),
+                            ActiveChatParticipant(
+                                user_id=seeker.id, chat_id=chat_id, joined_at=utc_now
+                            ),
+                        ]
+                    )
+                    await ensure_bilateral_connections(
+                        session, seeker.id, partner.id, utc_now=utc_now
+                    )
+                    await session.flush()
 
-                chat_id = uuid.uuid4()
-                chat_session = ChatSession(
-                    id=chat_id,
-                    chat_type="RANDOM",
-                    direct_request_id=None,
-                    direct_request_status=None,
-                    participant_one_id=partner.id,
-                    participant_two_id=seeker.id,
-                    status="ACTIVE",
-                    participant_one_sent_msg=False,
-                    participant_two_sent_msg=False,
-                    is_charged=False,
-                    created_at=utc_now,
-                    started_at=utc_now,
-                )
-                session.add(chat_session)
-                await session.flush()
-
-                session.add_all(
-                    [
-                        ActiveChatParticipant(
-                            user_id=partner.id, chat_id=chat_id, joined_at=utc_now
-                        ),
-                        ActiveChatParticipant(
-                            user_id=seeker.id, chat_id=chat_id, joined_at=utc_now
-                        ),
-                    ]
-                )
-                await ensure_bilateral_connections(session, seeker.id, partner.id, utc_now=utc_now)
-                await session.flush()
-
-                return MatchResult(
-                    status="MATCHED",
-                    chat_session_id=chat_id,
-                    seeker_telegram_id=seeker.telegram_user_id,
-                    partner_telegram_id=partner.telegram_user_id,
-                    seeker_profile=seeker_dto,
-                    partner_profile=partner_dto,
-                    matched_via_relaxed=used_relaxed,
-                )
+                    return MatchResult(
+                        status="MATCHED",
+                        chat_session_id=chat_id,
+                        seeker_telegram_id=seeker.telegram_user_id,
+                        partner_telegram_id=partner.telegram_user_id,
+                        seeker_profile=seeker_dto,
+                        partner_profile=partner_dto,
+                        matched_via_relaxed=used_relaxed,
+                    )
+            if remove_seeker_from_queue:
+                await self._queue_remove(seeker_id)
+            if error_to_raise is not None:
+                raise error_to_raise
+            return None
         except IntegrityError:
             # Concurrency collision on ActiveChatParticipant PK: re-check seeker status
             async with self._db_manager.session() as session:

@@ -111,6 +111,8 @@ class DirectRequestService:
             raise ValueError("شناسه عمومی کاربر وارد نشده است.")
 
         utc_now = now_utc()
+        error_to_raise: Exception | None = None
+        send_result: DirectRequestSendResult | None = None
 
         async with self._db_manager.session() as session:
             req_res = await session.execute(
@@ -119,111 +121,144 @@ class DirectRequestService:
             requester = req_res.scalar_one_or_none()
             await reconcile_user_suspension_in_session(session, requester, utc_now=utc_now)
             if not _is_user_chat_eligible(requester):
-                raise PermissionError(
+                error_to_raise = PermissionError(
                     "برای ارسال درخواست مستقیم باید حساب فعال و پروفایل تکمیل‌شده داشته باشید."
                 )
-            assert requester is not None
-            if await has_active_chat_restriction_in_session(session, requester.id, utc_now=utc_now):
-                raise PermissionError(
-                    "دسترسی گفتگوی شما محدود شده است و امکان ارسال درخواست جدید را ندارید."
-                )
-
-            tgt_res = await session.execute(
-                select(User).options(selectinload(User.profile)).where(User.public_id == clean_pid)
-            )
-            target = tgt_res.scalar_one_or_none()
-            await reconcile_user_suspension_in_session(session, target, utc_now=utc_now)
-            if (
-                not _is_user_chat_eligible(target)
-                or (
-                    target is not None
-                    and target.profile is not None
-                    and target.profile.visibility != "PUBLIC"
-                )
-                or (
-                    target is not None
-                    and await has_active_chat_restriction_in_session(
-                        session, target.id, utc_now=utc_now
+            else:
+                assert requester is not None
+                if await has_active_chat_restriction_in_session(
+                    session, requester.id, utc_now=utc_now
+                ):
+                    error_to_raise = PermissionError(
+                        "دسترسی گفتگوی شما محدود شده است و امکان ارسال درخواست جدید را ندارید."
                     )
-                )
-            ):
-                raise LookupError("کاربر مورد نظر یافت نشد یا پروفایل او در دسترس نیست.")
-            assert target is not None
+                else:
+                    tgt_res = await session.execute(
+                        select(User)
+                        .options(selectinload(User.profile))
+                        .where(User.public_id == clean_pid)
+                    )
+                    target = tgt_res.scalar_one_or_none()
+                    await reconcile_user_suspension_in_session(session, target, utc_now=utc_now)
+                    if (
+                        not _is_user_chat_eligible(target)
+                        or (
+                            target is not None
+                            and target.profile is not None
+                            and target.profile.visibility != "PUBLIC"
+                        )
+                        or (
+                            target is not None
+                            and await has_active_chat_restriction_in_session(
+                                session, target.id, utc_now=utc_now
+                            )
+                        )
+                    ):
+                        error_to_raise = LookupError(
+                            "کاربر مورد نظر یافت نشد یا پروفایل او در دسترس نیست."
+                        )
+                    else:
+                        assert target is not None
+                        expiry_hours = await get_effective_direct_request_expiry_hours_in_session(
+                            session
+                        )
+                        expires_at = utc_now + timedelta(hours=expiry_hours)
 
-            expiry_hours = await get_effective_direct_request_expiry_hours_in_session(session)
-            expires_at = utc_now + timedelta(hours=expiry_hours)
+                        if requester.id == target.id:
+                            error_to_raise = ValueError(
+                                "امکان ارسال درخواست گفتگو به خودتان وجود ندارد."
+                            )
+                        elif await has_bidirectional_block(session, requester.id, target.id):
+                            error_to_raise = PermissionError(
+                                "امکان ارسال درخواست به این کاربر وجود ندارد."
+                            )
+                        else:
+                            # Check whether requester or target is currently in an active chat
+                            req_active = (
+                                await session.execute(
+                                    select(
+                                        exists().where(
+                                            ActiveChatParticipant.user_id == requester.id
+                                        )
+                                    )
+                                )
+                            ).scalar_one()
+                            if req_active:
+                                error_to_raise = RuntimeError(
+                                    "شما هم‌اکنون در یک گفتگوی فعال هستید."
+                                )
+                            else:
+                                tgt_active = (
+                                    await session.execute(
+                                        select(
+                                            exists().where(
+                                                ActiveChatParticipant.user_id == target.id
+                                            )
+                                        )
+                                    )
+                                ).scalar_one()
+                                if tgt_active:
+                                    error_to_raise = RuntimeError(
+                                        "کاربر مورد نظر در حال حاضر در گفتگوی دیگری مشغول است."
+                                    )
+                                else:
+                                    # Expire any stale pending request in this direction first
+                                    await session.execute(
+                                        update(DirectRequest)
+                                        .where(
+                                            DirectRequest.requester_id == requester.id,
+                                            DirectRequest.target_id == target.id,
+                                            DirectRequest.status == "PENDING",
+                                            DirectRequest.expires_at <= utc_now,
+                                        )
+                                        .values(status="EXPIRED")
+                                    )
 
-            if requester.id == target.id:
-                raise ValueError("امکان ارسال درخواست گفتگو به خودتان وجود ندارد.")
+                                    # Check existing live pending request in the same direction
+                                    dup_res = await session.execute(
+                                        select(DirectRequest.id).where(
+                                            DirectRequest.requester_id == requester.id,
+                                            DirectRequest.target_id == target.id,
+                                            DirectRequest.status == "PENDING",
+                                            DirectRequest.expires_at > utc_now,
+                                        )
+                                    )
+                                    if dup_res.scalar_one_or_none() is not None:
+                                        error_to_raise = ValueError(
+                                            "شما قبلاً یک درخواست در انتظار برای این کاربر "
+                                            "ارسال کرده‌اید."
+                                        )
+                                    else:
+                                        requester.last_activity_at = utc_now
+                                        direct_req = DirectRequest(
+                                            requester_id=requester.id,
+                                            target_id=target.id,
+                                            status="PENDING",
+                                            expires_at=expires_at,
+                                            created_at=utc_now,
+                                        )
+                                        try:
+                                            async with session.begin_nested():
+                                                session.add(direct_req)
+                                                await session.flush()
+                                        except IntegrityError:
+                                            error_to_raise = ValueError(
+                                                "درخواست در انتظار تکراری برای این کاربر وجود دارد."
+                                            )
+                                        else:
+                                            await session.refresh(direct_req)
+                                            send_result = DirectRequestSendResult(
+                                                request_id=direct_req.id,
+                                                target_telegram_id=target.telegram_user_id,
+                                                requester_profile=_user_to_public_dto(requester),
+                                                target_profile=_user_to_public_dto(target),
+                                                expires_at=direct_req.expires_at,
+                                            )
 
-            if await has_bidirectional_block(session, requester.id, target.id):
-                raise PermissionError("امکان ارسال درخواست به این کاربر وجود ندارد.")
-
-            # Check whether requester or target is currently in an active chat
-            req_active = (
-                await session.execute(
-                    select(exists().where(ActiveChatParticipant.user_id == requester.id))
-                )
-            ).scalar_one()
-            if req_active:
-                raise RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
-
-            tgt_active = (
-                await session.execute(
-                    select(exists().where(ActiveChatParticipant.user_id == target.id))
-                )
-            ).scalar_one()
-            if tgt_active:
-                raise RuntimeError("کاربر مورد نظر در حال حاضر در گفتگوی دیگری مشغول است.")
-
-            # Expire any stale pending request in this direction first
-            await session.execute(
-                update(DirectRequest)
-                .where(
-                    DirectRequest.requester_id == requester.id,
-                    DirectRequest.target_id == target.id,
-                    DirectRequest.status == "PENDING",
-                    DirectRequest.expires_at <= utc_now,
-                )
-                .values(status="EXPIRED")
-            )
-
-            # Check existing live pending request in the same direction
-            dup_res = await session.execute(
-                select(DirectRequest.id).where(
-                    DirectRequest.requester_id == requester.id,
-                    DirectRequest.target_id == target.id,
-                    DirectRequest.status == "PENDING",
-                    DirectRequest.expires_at > utc_now,
-                )
-            )
-            if dup_res.scalar_one_or_none() is not None:
-                raise ValueError("شما قبلاً یک درخواست در انتظار برای این کاربر ارسال کرده‌اید.")
-
-            requester.last_activity_at = utc_now
-            direct_req = DirectRequest(
-                requester_id=requester.id,
-                target_id=target.id,
-                status="PENDING",
-                expires_at=expires_at,
-                created_at=utc_now,
-            )
-            try:
-                async with session.begin_nested():
-                    session.add(direct_req)
-                    await session.flush()
-            except IntegrityError as exc:
-                raise ValueError("درخواست در انتظار تکراری برای این کاربر وجود دارد.") from exc
-
-            await session.refresh(direct_req)
-
-            return DirectRequestSendResult(
-                request_id=direct_req.id,
-                target_telegram_id=target.telegram_user_id,
-                requester_profile=_user_to_public_dto(requester),
-                target_profile=_user_to_public_dto(target),
-                expires_at=direct_req.expires_at,
-            )
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert send_result is not None
+        return send_result
 
     async def respond_to_direct_request(
         self,
@@ -344,77 +379,80 @@ class DirectRequestService:
                 )
                 if active_rows:
                     if target.id in active_rows:
-                        raise RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
-                    raise RuntimeError("کاربر درخواست‌دهنده در حال حاضر در گفتگوی دیگری مشغول است.")
-
-                # Transition DirectRequest -> ACCEPTED and flush so composite FK is satisfied
-                direct_req.status = "ACCEPTED"
-                direct_req.responded_at = utc_now
-                await session.flush()
-
-                # Cancel any reverse pending request between the same pair
-                await session.execute(
-                    update(DirectRequest)
-                    .where(
-                        DirectRequest.requester_id == target.id,
-                        DirectRequest.target_id == requester.id,
-                        DirectRequest.status == "PENDING",
-                    )
-                    .values(status="CANCELLED", responded_at=utc_now)
-                )
-
-                chat_id = uuid.uuid4()
-                chat_session = ChatSession(
-                    id=chat_id,
-                    chat_type="DIRECT",
-                    direct_request_id=direct_req.id,
-                    direct_request_status="ACCEPTED",
-                    participant_one_id=direct_req.requester_id,
-                    participant_two_id=direct_req.target_id,
-                    status="ACTIVE",
-                    participant_one_sent_msg=False,
-                    participant_two_sent_msg=False,
-                    is_charged=False,
-                    created_at=utc_now,
-                    started_at=utc_now,
-                )
-                session.add(chat_session)
-                await session.flush()
-
-                try:
-                    async with session.begin_nested():
-                        session.add_all(
-                            [
-                                ActiveChatParticipant(
-                                    user_id=requester.id,
-                                    chat_id=chat_id,
-                                    joined_at=utc_now,
-                                ),
-                                ActiveChatParticipant(
-                                    user_id=target.id,
-                                    chat_id=chat_id,
-                                    joined_at=utc_now,
-                                ),
-                            ]
+                        error_to_raise = RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
+                    else:
+                        error_to_raise = RuntimeError(
+                            "کاربر درخواست‌دهنده در حال حاضر در گفتگوی دیگری مشغول است."
                         )
-                        await session.flush()
-                except IntegrityError as exc:
-                    raise RuntimeError("امکان شروع هم‌زمان دو گفتگوی فعال وجود ندارد.") from exc
+                else:
+                    # Transition DirectRequest -> ACCEPTED and flush so composite FK is satisfied
+                    direct_req.status = "ACCEPTED"
+                    direct_req.responded_at = utc_now
+                    await session.flush()
 
-                await ensure_bilateral_connections(
-                    session, requester.id, target.id, utc_now=utc_now
-                )
-                await session.flush()
+                    # Cancel any reverse pending request between the same pair
+                    await session.execute(
+                        update(DirectRequest)
+                        .where(
+                            DirectRequest.requester_id == target.id,
+                            DirectRequest.target_id == requester.id,
+                            DirectRequest.status == "PENDING",
+                        )
+                        .values(status="CANCELLED", responded_at=utc_now)
+                    )
 
-                return DirectRequestDecisionResult(
-                    request_id=direct_req.id,
-                    status="ACCEPTED",
-                    chat_session_id=chat_id,
-                    requester_telegram_id=requester.telegram_user_id,
-                    target_telegram_id=target.telegram_user_id,
-                    requester_profile=_user_to_public_dto(requester),
-                    target_profile=_user_to_public_dto(target),
-                )
+                    chat_id = uuid.uuid4()
+                    chat_session = ChatSession(
+                        id=chat_id,
+                        chat_type="DIRECT",
+                        direct_request_id=direct_req.id,
+                        direct_request_status="ACCEPTED",
+                        participant_one_id=direct_req.requester_id,
+                        participant_two_id=direct_req.target_id,
+                        status="ACTIVE",
+                        participant_one_sent_msg=False,
+                        participant_two_sent_msg=False,
+                        is_charged=False,
+                        created_at=utc_now,
+                        started_at=utc_now,
+                    )
+                    session.add(chat_session)
+                    await session.flush()
+
+                    try:
+                        async with session.begin_nested():
+                            session.add_all(
+                                [
+                                    ActiveChatParticipant(
+                                        user_id=requester.id,
+                                        chat_id=chat_id,
+                                        joined_at=utc_now,
+                                    ),
+                                    ActiveChatParticipant(
+                                        user_id=target.id,
+                                        chat_id=chat_id,
+                                        joined_at=utc_now,
+                                    ),
+                                ]
+                            )
+                            await session.flush()
+                    except IntegrityError as exc:
+                        raise RuntimeError("امکان شروع هم‌زمان دو گفتگوی فعال وجود ندارد.") from exc
+
+                    await ensure_bilateral_connections(
+                        session, requester.id, target.id, utc_now=utc_now
+                    )
+                    await session.flush()
+
+                    return DirectRequestDecisionResult(
+                        request_id=direct_req.id,
+                        status="ACCEPTED",
+                        chat_session_id=chat_id,
+                        requester_telegram_id=requester.telegram_user_id,
+                        target_telegram_id=target.telegram_user_id,
+                        requester_profile=_user_to_public_dto(requester),
+                        target_profile=_user_to_public_dto(target),
+                    )
 
         if error_to_raise is not None:
             raise error_to_raise

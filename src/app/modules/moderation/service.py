@@ -82,6 +82,9 @@ class ReportService:
         clean_desc = validate_report_description(description)
         utc_now = now_utc()
 
+        error_to_raise: Exception | None = None
+        report_result: ReportSubmissionResult | None = None
+
         async with self._db_manager.session() as session:
             reporter = (
                 await session.execute(select(User).where(User.id == reporter_user_id))
@@ -90,139 +93,170 @@ class ReportService:
                 raise PermissionError("حساب کاربری گزارش‌دهنده یافت نشد.")
             await reconcile_user_suspension_in_session(session, reporter, utc_now=utc_now)
             if reporter.status != "ACTIVE" or not reporter.age_18_plus_declared:
-                raise PermissionError("فقط کاربران فعال و تأییدشده مجاز به ثبت گزارش هستند.")
-
-            target: User | None = None
-            if reported_user_id is not None:
-                target = (
-                    await session.execute(
-                        select(User).where(User.id == reported_user_id, User.status != "DELETED")
-                    )
-                ).scalar_one_or_none()
-            elif reported_public_id and reported_public_id.strip():
-                target = (
-                    await session.execute(
-                        select(User).where(
-                            User.public_id == reported_public_id.strip(),
-                            User.status != "DELETED",
-                        )
-                    )
-                ).scalar_one_or_none()
-            else:
-                raise ValueError("شناسه کاربر گزارش‌شده مشخص نشده است.")
-
-            if target is None:
-                raise LookupError("کاربر مورد نظر یافت نشد.")
-            if target.id == reporter.id:
-                raise ValueError("امکان ثبت گزارش علیه خودتان وجود ندارد.")
-
-            resolved_chat_id = chat_session_id
-            resolved_msg: ChatMessage | None = None
-
-            if reported_message_id is not None:
-                resolved_msg = (
-                    await session.execute(
-                        select(ChatMessage).where(ChatMessage.id == reported_message_id)
-                    )
-                ).scalar_one_or_none()
-                if resolved_msg is None:
-                    raise LookupError("پیام مورد نظر برای گزارش یافت نشد.")
-                if resolved_chat_id is not None and resolved_msg.chat_id != resolved_chat_id:
-                    raise ValueError("پیام انتخاب‌شده متعلق به این جلسه گفتگو نیست.")
-                resolved_chat_id = resolved_msg.chat_id
-                if {resolved_msg.sender_id, resolved_msg.recipient_id} != {reporter.id, target.id}:
-                    raise PermissionError("شما مجاز به گزارش پیام متعلق به گفتگوی دیگران نیستید.")
-
-            if resolved_chat_id is not None:
-                chat = (
-                    await session.execute(
-                        select(ChatSession).where(ChatSession.id == resolved_chat_id)
-                    )
-                ).scalar_one_or_none()
-                if chat is None:
-                    raise LookupError("جلسه گفتگوی مورد نظر یافت نشد.")
-                if {chat.participant_one_id, chat.participant_two_id} != {reporter.id, target.id}:
-                    raise PermissionError("شما عضو این جلسه گفتگو نیستید.")
-
-            await self._check_duplicate_or_flood(
-                session,
-                reporter_id=reporter.id,
-                reported_user_id=target.id,
-                chat_session_id=resolved_chat_id,
-                utc_now=utc_now,
-            )
-
-            report = Report(
-                reporter_id=reporter.id,
-                reported_user_id=target.id,
-                chat_session_id=resolved_chat_id,
-                reported_message_id=resolved_msg.id if resolved_msg is not None else None,
-                category=norm_category,
-                description=clean_desc,
-                status="PENDING",
-                created_at=utc_now,
-            )
-            try:
-                async with session.begin_nested():
-                    session.add(report)
-                    await session.flush()
-            except IntegrityError as exc:
-                raise ValueError("امکان ثبت گزارش تکراری برای این کاربر وجود ندارد.") from exc
-
-            await session.refresh(report)
-
-            holds_created = 0
-            if resolved_chat_id is not None:
-                holds_created = await self._create_user_report_evidence_holds(
-                    session,
-                    report=report,
-                    chat_session_id=resolved_chat_id,
-                    reported_user_id=target.id,
-                    specific_message=resolved_msg,
-                    utc_now=utc_now,
+                error_to_raise = PermissionError(
+                    "فقط کاربران فعال و تأییدشده مجاز به ثبت گزارش هستند."
                 )
+            else:
+                target: User | None = None
+                if reported_user_id is not None:
+                    target = (
+                        await session.execute(
+                            select(User).where(
+                                User.id == reported_user_id,
+                                User.status != "DELETED",
+                            )
+                        )
+                    ).scalar_one_or_none()
+                elif reported_public_id and reported_public_id.strip():
+                    target = (
+                        await session.execute(
+                            select(User).where(
+                                User.public_id == reported_public_id.strip(),
+                                User.status != "DELETED",
+                            )
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    error_to_raise = ValueError("شناسه کاربر گزارش‌شده مشخص نشده است.")
 
-            (
-                escalation_triggered,
-                escalation_id,
-                distinct_reporters_30d,
-                admin_telegram_ids,
-            ) = await self._evaluate_threshold_escalation_in_session(
-                session,
-                target_user_id=target.id,
-                trigger_report_id=report.id,
-                utc_now=utc_now,
-            )
+                if error_to_raise is None:
+                    if target is None:
+                        error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
+                    elif target.id == reporter.id:
+                        error_to_raise = ValueError("امکان ثبت گزارش علیه خودتان وجود ندارد.")
 
-            reporter.last_activity_at = utc_now
-            await session.flush()
+                resolved_chat_id = chat_session_id
+                resolved_msg: ChatMessage | None = None
 
-            logger.info(
-                "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s "
-                "distinct_30d=%s escalation_triggered=%s escalation_id=%s",
-                report.id,
-                reporter.id,
-                target.id,
-                norm_category,
-                holds_created,
-                distinct_reporters_30d,
-                escalation_triggered,
-                escalation_id,
-            )
+                if error_to_raise is None and reported_message_id is not None:
+                    assert target is not None
+                    resolved_msg = (
+                        await session.execute(
+                            select(ChatMessage).where(ChatMessage.id == reported_message_id)
+                        )
+                    ).scalar_one_or_none()
+                    if resolved_msg is None:
+                        error_to_raise = LookupError("پیام مورد نظر برای گزارش یافت نشد.")
+                    elif resolved_chat_id is not None and resolved_msg.chat_id != resolved_chat_id:
+                        error_to_raise = ValueError("پیام انتخاب‌شده متعلق به این جلسه گفتگو نیست.")
+                    else:
+                        resolved_chat_id = resolved_msg.chat_id
+                        if {resolved_msg.sender_id, resolved_msg.recipient_id} != {
+                            reporter.id,
+                            target.id,
+                        }:
+                            error_to_raise = PermissionError(
+                                "شما مجاز به گزارش پیام متعلق به گفتگوی دیگران نیستید."
+                            )
 
-            return ReportSubmissionResult(
-                report_id=report.id,
-                status=report.status,
-                category=report.category,
-                reported_public_id=target.public_id,
-                chat_session_id=report.chat_session_id,
-                evidence_holds_created=holds_created,
-                created_at=as_utc(report.created_at),
-                escalation_triggered=escalation_triggered,
-                escalation_id=escalation_id,
-                distinct_reporters_30d=distinct_reporters_30d,
-                escalation_admin_telegram_ids=admin_telegram_ids,
-            )
+                if error_to_raise is None and resolved_chat_id is not None:
+                    assert target is not None
+                    chat = (
+                        await session.execute(
+                            select(ChatSession).where(ChatSession.id == resolved_chat_id)
+                        )
+                    ).scalar_one_or_none()
+                    if chat is None:
+                        error_to_raise = LookupError("جلسه گفتگوی مورد نظر یافت نشد.")
+                    elif {chat.participant_one_id, chat.participant_two_id} != {
+                        reporter.id,
+                        target.id,
+                    }:
+                        error_to_raise = PermissionError("شما عضو این جلسه گفتگو نیستید.")
+
+                if error_to_raise is None:
+                    assert target is not None
+                    try:
+                        await self._check_duplicate_or_flood(
+                            session,
+                            reporter_id=reporter.id,
+                            reported_user_id=target.id,
+                            chat_session_id=resolved_chat_id,
+                            utc_now=utc_now,
+                        )
+                    except (ValueError, RuntimeError) as exc:
+                        error_to_raise = exc
+
+                if error_to_raise is None:
+                    assert target is not None
+                    report = Report(
+                        reporter_id=reporter.id,
+                        reported_user_id=target.id,
+                        chat_session_id=resolved_chat_id,
+                        reported_message_id=resolved_msg.id if resolved_msg is not None else None,
+                        category=norm_category,
+                        description=clean_desc,
+                        status="PENDING",
+                        created_at=utc_now,
+                    )
+                    try:
+                        async with session.begin_nested():
+                            session.add(report)
+                            await session.flush()
+                    except IntegrityError:
+                        error_to_raise = ValueError(
+                            "امکان ثبت گزارش تکراری برای این کاربر وجود ندارد."
+                        )
+                    else:
+                        await session.refresh(report)
+
+                        holds_created = 0
+                        if resolved_chat_id is not None:
+                            holds_created = await self._create_user_report_evidence_holds(
+                                session,
+                                report=report,
+                                chat_session_id=resolved_chat_id,
+                                reported_user_id=target.id,
+                                specific_message=resolved_msg,
+                                utc_now=utc_now,
+                            )
+
+                        (
+                            escalation_triggered,
+                            escalation_id,
+                            distinct_reporters_30d,
+                            admin_telegram_ids,
+                        ) = await self._evaluate_threshold_escalation_in_session(
+                            session,
+                            target_user_id=target.id,
+                            trigger_report_id=report.id,
+                            utc_now=utc_now,
+                        )
+
+                        reporter.last_activity_at = utc_now
+                        await session.flush()
+
+                        logger.info(
+                            "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s "
+                            "distinct_30d=%s escalation_triggered=%s escalation_id=%s",
+                            report.id,
+                            reporter.id,
+                            target.id,
+                            norm_category,
+                            holds_created,
+                            distinct_reporters_30d,
+                            escalation_triggered,
+                            escalation_id,
+                        )
+
+                        report_result = ReportSubmissionResult(
+                            report_id=report.id,
+                            status=report.status,
+                            category=report.category,
+                            reported_public_id=target.public_id,
+                            chat_session_id=report.chat_session_id,
+                            evidence_holds_created=holds_created,
+                            created_at=as_utc(report.created_at),
+                            escalation_triggered=escalation_triggered,
+                            escalation_id=escalation_id,
+                            distinct_reporters_30d=distinct_reporters_30d,
+                            escalation_admin_telegram_ids=admin_telegram_ids,
+                        )
+
+        if error_to_raise is not None:
+            raise error_to_raise
+        assert report_result is not None
+        return report_result
 
     async def record_escalation_alert_delivery(
         self,
