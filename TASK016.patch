@@ -1,0 +1,2701 @@
+diff --git a/src/app/main.py b/src/app/main.py
+index 4c7d91f..7866fa1 100644
+--- a/src/app/main.py
++++ b/src/app/main.py
+@@ -5,7 +5,7 @@ import contextlib
+ import signal
+ import sys
+ 
+-from aiogram.exceptions import TelegramUnauthorizedError
++from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
+ from pydantic import ValidationError
+ from redis.exceptions import RedisError
+ from sqlalchemy.exc import SQLAlchemyError
+@@ -27,7 +27,7 @@ async def run_app() -> None:
+     # Step 1: Load and validate configuration
+     try:
+         settings = get_settings()
+-    except ValidationError as exc:
++    except (ValidationError, ValueError) as exc:
+         sys.stderr.write(f"Configuration error: Invalid or missing required settings:\n{exc}\n")
+         sys.exit(1)
+ 
+@@ -93,7 +93,7 @@ async def run_app() -> None:
+             finally:
+                 await polling_lock.release()
+ 
+-    except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
++    except (KeyboardInterrupt, asyncio.CancelledError):
+         logger.info("Application shutdown completed.")
+     except PollingConflictError as exc:
+         logger.critical(
+@@ -109,7 +109,14 @@ async def run_app() -> None:
+             extra={"error_category": "telegram_auth"},
+         )
+         sys.exit(1)
+-    except (OSError, TimeoutError, SQLAlchemyError, RedisError, RuntimeError) as exc:
++    except (
++        OSError,
++        TimeoutError,
++        SQLAlchemyError,
++        RedisError,
++        RuntimeError,
++        TelegramAPIError,
++    ) as exc:
+         logger.critical(
+             "Infrastructure or startup readiness failure: %s",
+             exc,
+@@ -133,7 +140,7 @@ def main() -> None:
+     """Synchronous process entrypoint."""
+     try:
+         asyncio.run(run_app())
+-    except (KeyboardInterrupt, SystemExit):
++    except KeyboardInterrupt:
+         pass
+ 
+ 
+diff --git a/src/app/modules/admin/service.py b/src/app/modules/admin/service.py
+index 4ba55f0..7e773ad 100644
+--- a/src/app/modules/admin/service.py
++++ b/src/app/modules/admin/service.py
+@@ -705,6 +705,8 @@ class AdminService:
+             raise AdminValidationError("شناسه عمومی کاربر وارد نشده است.")
+ 
+         utc_now = now_utc()
++        error_to_raise: Exception | None = None
++        outcome: ModerationOutcomeDTO | None = None
+         async with self._db_manager.session() as session:
+             actor = await require_admin_actor_in_session(
+                 session,
+@@ -728,64 +730,74 @@ class AdminService:
+             )
+ 
+             if target.status == "BANNED" and actor.role != ROLE_SUPER_ADMIN:
+-                raise AdminPermissionError("رفع مسدودیت دائم فقط توسط سوپر ادمین امکان‌پذیر است.")
+-
+-            if target.status == "ACTIVE" and not restriction_before.is_chat_restricted:
+-                raise AdminConflictError("این کاربر در حال حاضر هیچ محدودیت یا تعلیق فعالی ندارد.")
+-
+-            payload_before = {
+-                "status": target.status,
+-                "suspended_until": target.suspended_until,
+-                "suspension_reason": target.suspension_reason,
+-                "is_chat_restricted": restriction_before.is_chat_restricted,
+-            }
++                error_to_raise = AdminPermissionError(
++                    "رفع مسدودیت دائم فقط توسط سوپر ادمین امکان‌پذیر است."
++                )
++            elif target.status == "ACTIVE" and not restriction_before.is_chat_restricted:
++                error_to_raise = AdminConflictError(
++                    "این کاربر در حال حاضر هیچ محدودیت یا تعلیق فعالی ندارد."
++                )
++            else:
++                payload_before = {
++                    "status": target.status,
++                    "suspended_until": target.suspended_until,
++                    "suspension_reason": target.suspension_reason,
++                    "is_chat_restricted": restriction_before.is_chat_restricted,
++                }
++
++                target.status = "ACTIVE"
++                target.suspended_until = None
++                target.suspension_reason = None
+ 
+-            target.status = "ACTIVE"
+-            target.suspended_until = None
+-            target.suspension_reason = None
++                # Expire active CHAT_RESTRICTION / TEMPORARY_SUSPENSION rows so enforcement lifts
++                await session.execute(
++                    update(ModerationAction)
++                    .where(
++                        ModerationAction.user_id == target.id,
++                        ModerationAction.action_type.in_(
++                            ["CHAT_RESTRICTION", "TEMPORARY_SUSPENSION"]
++                        ),
++                        or_(
++                            ModerationAction.expires_at.is_(None),
++                            ModerationAction.expires_at > utc_now,
++                        ),
++                    )
++                    .values(expires_at=utc_now)
++                )
++                await session.flush()
+ 
+-            # Expire active CHAT_RESTRICTION / TEMPORARY_SUSPENSION rows so enforcement lifts
+-            await session.execute(
+-                update(ModerationAction)
+-                .where(
+-                    ModerationAction.user_id == target.id,
+-                    ModerationAction.action_type.in_(["CHAT_RESTRICTION", "TEMPORARY_SUSPENSION"]),
+-                    or_(
+-                        ModerationAction.expires_at.is_(None),
+-                        ModerationAction.expires_at > utc_now,
+-                    ),
++                audit_entry = await record_audit_log_in_session(
++                    session,
++                    admin_user_id=actor.user_id,
++                    action="USER_RESTORE",
++                    target_type="USER",
++                    target_id=str(target.id),
++                    payload_before=payload_before,
++                    payload_after={
++                        "status": "ACTIVE",
++                        "suspended_until": None,
++                        "is_chat_restricted": False,
++                    },
++                    reason=clean_reason,
++                    utc_now=utc_now,
+                 )
+-                .values(expires_at=utc_now)
+-            )
+-            await session.flush()
+ 
+-            audit_entry = await record_audit_log_in_session(
+-                session,
+-                admin_user_id=actor.user_id,
+-                action="USER_RESTORE",
+-                target_type="USER",
+-                target_id=str(target.id),
+-                payload_before=payload_before,
+-                payload_after={
+-                    "status": "ACTIVE",
+-                    "suspended_until": None,
+-                    "is_chat_restricted": False,
+-                },
+-                reason=clean_reason,
+-                utc_now=utc_now,
+-            )
++                outcome = ModerationOutcomeDTO(
++                    action_id=None,
++                    action_type="RESTORE",
++                    target_user_id=target.id,
++                    target_public_id=target.public_id,
++                    target_status="ACTIVE",
++                    is_chat_restricted=False,
++                    expires_at=None,
++                    audit_log_id=audit_entry.id,
++                    target_telegram_id=target.telegram_user_id,
++                )
+ 
+-            return ModerationOutcomeDTO(
+-                action_id=None,
+-                action_type="RESTORE",
+-                target_user_id=target.id,
+-                target_public_id=target.public_id,
+-                target_status="ACTIVE",
+-                is_chat_restricted=False,
+-                expires_at=None,
+-                audit_log_id=audit_entry.id,
+-                target_telegram_id=target.telegram_user_id,
+-            )
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert outcome is not None
++        return outcome
+ 
+     async def _terminate_user_active_chat_in_session(
+         self,
+diff --git a/src/app/modules/chat/connections.py b/src/app/modules/chat/connections.py
+index 636996d..d6ec19b 100644
+--- a/src/app/modules/chat/connections.py
++++ b/src/app/modules/chat/connections.py
+@@ -241,113 +241,121 @@ class ConnectionAndBlockService:
+         clean_pid = target_public_id.strip()
+         utc_now = now_utc()
+ 
++        error_to_raise: Exception | None = None
++        block_result: BlockResult | None = None
++
+         async with self._db_manager.session() as session:
+             blocker_res = await session.execute(select(User).where(User.id == blocker_user_id))
+             blocker = blocker_res.scalar_one_or_none()
+             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
+             if blocker is None or blocker.status != "ACTIVE":
+-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+-
+-            target_res = await session.execute(
+-                select(User).where(User.public_id == clean_pid, User.status != "DELETED")
+-            )
+-            target = target_res.scalar_one_or_none()
+-            if target is None:
+-                raise LookupError("کاربر مورد نظر یافت نشد.")
+-            if target.id == blocker.id:
+-                raise ValueError("امکان مسدود کردن خودتان وجود ندارد.")
+-
+-            existing_block_res = await session.execute(
+-                select(UserBlock).where(
+-                    UserBlock.blocker_id == blocker.id,
+-                    UserBlock.blocked_id == target.id,
++                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
++            else:
++                target_res = await session.execute(
++                    select(User).where(User.public_id == clean_pid, User.status != "DELETED")
+                 )
+-            )
+-            existing_block = existing_block_res.scalar_one_or_none()
+-            already_blocked = existing_block is not None
+-            if existing_block is None:
+-                session.add(
+-                    UserBlock(
+-                        blocker_id=blocker.id,
+-                        blocked_id=target.id,
+-                        reason=reason[:100] if reason else None,
+-                        created_at=utc_now,
++                target = target_res.scalar_one_or_none()
++                if target is None:
++                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
++                elif target.id == blocker.id:
++                    error_to_raise = ValueError("امکان مسدود کردن خودتان وجود ندارد.")
++                else:
++                    existing_block_res = await session.execute(
++                        select(UserBlock).where(
++                            UserBlock.blocker_id == blocker.id,
++                            UserBlock.blocked_id == target.id,
++                        )
++                    )
++                    existing_block = existing_block_res.scalar_one_or_none()
++                    already_blocked = existing_block is not None
++                    if existing_block is None:
++                        session.add(
++                            UserBlock(
++                                blocker_id=blocker.id,
++                                blocked_id=target.id,
++                                reason=reason[:100] if reason else None,
++                                created_at=utc_now,
++                            )
++                        )
++                        await session.flush()
++
++                    # Cancel any pending direct requests in both directions
++                    await session.execute(
++                        update(DirectRequest)
++                        .where(
++                            DirectRequest.status == "PENDING",
++                            or_(
++                                and_(
++                                    DirectRequest.requester_id == blocker.id,
++                                    DirectRequest.target_id == target.id,
++                                ),
++                                and_(
++                                    DirectRequest.requester_id == target.id,
++                                    DirectRequest.target_id == blocker.id,
++                                ),
++                            ),
++                        )
++                        .values(status="CANCELLED", responded_at=utc_now)
+                     )
+-                )
+-                await session.flush()
+-
+-            # Cancel any pending direct requests in both directions
+-            await session.execute(
+-                update(DirectRequest)
+-                .where(
+-                    DirectRequest.status == "PENDING",
+-                    or_(
+-                        and_(
+-                            DirectRequest.requester_id == blocker.id,
+-                            DirectRequest.target_id == target.id,
+-                        ),
+-                        and_(
+-                            DirectRequest.requester_id == target.id,
+-                            DirectRequest.target_id == blocker.id,
+-                        ),
+-                    ),
+-                )
+-                .values(status="CANCELLED", responded_at=utc_now)
+-            )
+ 
+-            # Terminate any shared active chat immediately
+-            terminated_chat_id: uuid.UUID | None = None
+-            active_chat_res = await session.execute(
+-                select(ChatSession)
+-                .where(
+-                    ChatSession.status == "ACTIVE",
+-                    or_(
+-                        and_(
+-                            ChatSession.participant_one_id == blocker.id,
+-                            ChatSession.participant_two_id == target.id,
+-                        ),
+-                        and_(
+-                            ChatSession.participant_one_id == target.id,
+-                            ChatSession.participant_two_id == blocker.id,
++                    # Terminate any shared active chat immediately
++                    terminated_chat_id: uuid.UUID | None = None
++                    active_chat_res = await session.execute(
++                        select(ChatSession)
++                        .where(
++                            ChatSession.status == "ACTIVE",
++                            or_(
++                                and_(
++                                    ChatSession.participant_one_id == blocker.id,
++                                    ChatSession.participant_two_id == target.id,
++                                ),
++                                and_(
++                                    ChatSession.participant_one_id == target.id,
++                                    ChatSession.participant_two_id == blocker.id,
++                                ),
++                            ),
++                        )
++                        .with_for_update()
++                    )
++                    active_chat = active_chat_res.scalar_one_or_none()
++                    if active_chat is not None:
++                        active_chat.status = "ENDED"
++                        active_chat.end_reason = "BLOCKED"
++                        active_chat.ended_at = utc_now
++                        terminated_chat_id = active_chat.id
++
++                        await session.execute(
++                            delete(ActiveChatParticipant).where(
++                                ActiveChatParticipant.chat_id == active_chat.id
++                            )
++                        )
++                        if (
++                            active_chat.participant_one_sent_msg
++                            and active_chat.participant_two_sent_msg
++                            and not active_chat.is_charged
++                        ):
++                            await ChatSettlementService(
++                                self._db_manager, self._settings
++                            ).settle_chat_in_session(session, active_chat, utc_now=utc_now)
++
++                    blocker.last_activity_at = utc_now
++                    await session.flush()
++
++                    block_result = BlockResult(
++                        blocked=True,
++                        already_blocked=already_blocked,
++                        target_public_id=target.public_id,
++                        terminated_chat_id=terminated_chat_id,
++                        terminated_partner_telegram_id=(
++                            target.telegram_user_id if terminated_chat_id is not None else None
+                         ),
+-                    ),
+-                )
+-                .with_for_update()
+-            )
+-            active_chat = active_chat_res.scalar_one_or_none()
+-            if active_chat is not None:
+-                active_chat.status = "ENDED"
+-                active_chat.end_reason = "BLOCKED"
+-                active_chat.ended_at = utc_now
+-                terminated_chat_id = active_chat.id
+-
+-                await session.execute(
+-                    delete(ActiveChatParticipant).where(
+-                        ActiveChatParticipant.chat_id == active_chat.id
++                        blocker_telegram_id=blocker.telegram_user_id,
+                     )
+-                )
+-                if (
+-                    active_chat.participant_one_sent_msg
+-                    and active_chat.participant_two_sent_msg
+-                    and not active_chat.is_charged
+-                ):
+-                    await ChatSettlementService(
+-                        self._db_manager, self._settings
+-                    ).settle_chat_in_session(session, active_chat, utc_now=utc_now)
+-
+-            blocker.last_activity_at = utc_now
+-            await session.flush()
+-
+-            return BlockResult(
+-                blocked=True,
+-                already_blocked=already_blocked,
+-                target_public_id=target.public_id,
+-                terminated_chat_id=terminated_chat_id,
+-                terminated_partner_telegram_id=(
+-                    target.telegram_user_id if terminated_chat_id is not None else None
+-                ),
+-                blocker_telegram_id=blocker.telegram_user_id,
+-            )
++
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert block_result is not None
++        return block_result
+ 
+     async def block_active_chat_partner(
+         self,
+@@ -393,24 +401,32 @@ class ConnectionAndBlockService:
+             raise ValueError("شناسه کاربر نامعتبر است.")
+ 
+         utc_now = now_utc()
++        error_to_raise: Exception | None = None
++        target_public_id_out: str | None = None
+         async with self._db_manager.session() as session:
+             blocker = (
+                 await session.execute(select(User).where(User.id == blocker_user_id))
+             ).scalar_one_or_none()
+             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
+             if blocker is None or blocker.status != "ACTIVE":
+-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+-
+-            target = (
+-                await session.execute(
+-                    select(User).where(User.public_id == clean_pid, User.status != "DELETED")
+-                )
+-            ).scalar_one_or_none()
+-            if target is None:
+-                raise LookupError("کاربر مورد نظر یافت نشد.")
+-            if target.id == blocker.id:
+-                raise ValueError("امکان مسدود کردن خودتان وجود ندارد.")
+-            return target.public_id
++                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
++            else:
++                target = (
++                    await session.execute(
++                        select(User).where(User.public_id == clean_pid, User.status != "DELETED")
++                    )
++                ).scalar_one_or_none()
++                if target is None:
++                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
++                elif target.id == blocker.id:
++                    error_to_raise = ValueError("امکان مسدود کردن خودتان وجود ندارد.")
++                else:
++                    target_public_id_out = target.public_id
++
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert target_public_id_out is not None
++        return target_public_id_out
+ 
+     async def list_blocked_users(self, blocker_user_id: int) -> list[BlockedUserItemDTO]:
+         """List ONLY accounts explicitly blocked by the current user (never reverse blocks)."""
+@@ -445,34 +461,41 @@ class ConnectionAndBlockService:
+             raise ValueError("شناسه کاربر نامعتبر است.")
+ 
+         utc_now = now_utc()
++        error_to_raise: Exception | None = None
++        unblock_result: UnblockResult | None = None
+         async with self._db_manager.session() as session:
+             blocker = (
+                 await session.execute(select(User).where(User.id == blocker_user_id))
+             ).scalar_one_or_none()
+             await reconcile_user_suspension_in_session(session, blocker, utc_now=utc_now)
+             if blocker is None or blocker.status != "ACTIVE":
+-                raise PermissionError("کاربر یافت نشد یا غیرفعال است.")
+-
+-            target = (
+-                await session.execute(select(User).where(User.public_id == clean_pid))
+-            ).scalar_one_or_none()
+-            if target is None:
+-                raise LookupError("کاربر مورد نظر یافت نشد.")
+-            if target.id == blocker.id:
+-                raise ValueError("شناسه نامعتبر است.")
++                error_to_raise = PermissionError("کاربر یافت نشد یا غیرفعال است.")
++            else:
++                target = (
++                    await session.execute(select(User).where(User.public_id == clean_pid))
++                ).scalar_one_or_none()
++                if target is None:
++                    error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
++                elif target.id == blocker.id:
++                    error_to_raise = ValueError("شناسه نامعتبر است.")
++                else:
++                    res = await session.execute(
++                        delete(UserBlock).where(
++                            UserBlock.blocker_id == blocker.id,
++                            UserBlock.blocked_id == target.id,
++                        )
++                    )
++                    blocker.last_activity_at = utc_now
++                    await session.flush()
++
++                    removed = (res.rowcount or 0) > 0
++                    unblock_result = UnblockResult(
++                        unblocked=removed,
++                        already_unblocked=not removed,
++                        target_public_id=target.public_id,
++                    )
+ 
+-            res = await session.execute(
+-                delete(UserBlock).where(
+-                    UserBlock.blocker_id == blocker.id,
+-                    UserBlock.blocked_id == target.id,
+-                )
+-            )
+-            blocker.last_activity_at = utc_now
+-            await session.flush()
+-
+-            removed = (res.rowcount or 0) > 0
+-            return UnblockResult(
+-                unblocked=removed,
+-                already_unblocked=not removed,
+-                target_public_id=target.public_id,
+-            )
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert unblock_result is not None
++        return unblock_result
+diff --git a/src/app/modules/chat/direct_requests.py b/src/app/modules/chat/direct_requests.py
+index 2226f59..9406156 100644
+--- a/src/app/modules/chat/direct_requests.py
++++ b/src/app/modules/chat/direct_requests.py
+@@ -111,6 +111,8 @@ class DirectRequestService:
+             raise ValueError("شناسه عمومی کاربر وارد نشده است.")
+ 
+         utc_now = now_utc()
++        error_to_raise: Exception | None = None
++        send_result: DirectRequestSendResult | None = None
+ 
+         async with self._db_manager.session() as session:
+             req_res = await session.execute(
+@@ -119,111 +121,144 @@ class DirectRequestService:
+             requester = req_res.scalar_one_or_none()
+             await reconcile_user_suspension_in_session(session, requester, utc_now=utc_now)
+             if not _is_user_chat_eligible(requester):
+-                raise PermissionError(
++                error_to_raise = PermissionError(
+                     "برای ارسال درخواست مستقیم باید حساب فعال و پروفایل تکمیل‌شده داشته باشید."
+                 )
+-            assert requester is not None
+-            if await has_active_chat_restriction_in_session(session, requester.id, utc_now=utc_now):
+-                raise PermissionError(
+-                    "دسترسی گفتگوی شما محدود شده است و امکان ارسال درخواست جدید را ندارید."
+-                )
+-
+-            tgt_res = await session.execute(
+-                select(User).options(selectinload(User.profile)).where(User.public_id == clean_pid)
+-            )
+-            target = tgt_res.scalar_one_or_none()
+-            await reconcile_user_suspension_in_session(session, target, utc_now=utc_now)
+-            if (
+-                not _is_user_chat_eligible(target)
+-                or (
+-                    target is not None
+-                    and target.profile is not None
+-                    and target.profile.visibility != "PUBLIC"
+-                )
+-                or (
+-                    target is not None
+-                    and await has_active_chat_restriction_in_session(
+-                        session, target.id, utc_now=utc_now
++            else:
++                assert requester is not None
++                if await has_active_chat_restriction_in_session(
++                    session, requester.id, utc_now=utc_now
++                ):
++                    error_to_raise = PermissionError(
++                        "دسترسی گفتگوی شما محدود شده است و امکان ارسال درخواست جدید را ندارید."
+                     )
+-                )
+-            ):
+-                raise LookupError("کاربر مورد نظر یافت نشد یا پروفایل او در دسترس نیست.")
+-            assert target is not None
+-
+-            expiry_hours = await get_effective_direct_request_expiry_hours_in_session(session)
+-            expires_at = utc_now + timedelta(hours=expiry_hours)
+-
+-            if requester.id == target.id:
+-                raise ValueError("امکان ارسال درخواست گفتگو به خودتان وجود ندارد.")
+-
+-            if await has_bidirectional_block(session, requester.id, target.id):
+-                raise PermissionError("امکان ارسال درخواست به این کاربر وجود ندارد.")
+-
+-            # Check whether requester or target is currently in an active chat
+-            req_active = (
+-                await session.execute(
+-                    select(exists().where(ActiveChatParticipant.user_id == requester.id))
+-                )
+-            ).scalar_one()
+-            if req_active:
+-                raise RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
+-
+-            tgt_active = (
+-                await session.execute(
+-                    select(exists().where(ActiveChatParticipant.user_id == target.id))
+-                )
+-            ).scalar_one()
+-            if tgt_active:
+-                raise RuntimeError("کاربر مورد نظر در حال حاضر در گفتگوی دیگری مشغول است.")
+-
+-            # Expire any stale pending request in this direction first
+-            await session.execute(
+-                update(DirectRequest)
+-                .where(
+-                    DirectRequest.requester_id == requester.id,
+-                    DirectRequest.target_id == target.id,
+-                    DirectRequest.status == "PENDING",
+-                    DirectRequest.expires_at <= utc_now,
+-                )
+-                .values(status="EXPIRED")
+-            )
+-
+-            # Check existing live pending request in the same direction
+-            dup_res = await session.execute(
+-                select(DirectRequest.id).where(
+-                    DirectRequest.requester_id == requester.id,
+-                    DirectRequest.target_id == target.id,
+-                    DirectRequest.status == "PENDING",
+-                    DirectRequest.expires_at > utc_now,
+-                )
+-            )
+-            if dup_res.scalar_one_or_none() is not None:
+-                raise ValueError("شما قبلاً یک درخواست در انتظار برای این کاربر ارسال کرده‌اید.")
+-
+-            requester.last_activity_at = utc_now
+-            direct_req = DirectRequest(
+-                requester_id=requester.id,
+-                target_id=target.id,
+-                status="PENDING",
+-                expires_at=expires_at,
+-                created_at=utc_now,
+-            )
+-            try:
+-                async with session.begin_nested():
+-                    session.add(direct_req)
+-                    await session.flush()
+-            except IntegrityError as exc:
+-                raise ValueError("درخواست در انتظار تکراری برای این کاربر وجود دارد.") from exc
++                else:
++                    tgt_res = await session.execute(
++                        select(User)
++                        .options(selectinload(User.profile))
++                        .where(User.public_id == clean_pid)
++                    )
++                    target = tgt_res.scalar_one_or_none()
++                    await reconcile_user_suspension_in_session(session, target, utc_now=utc_now)
++                    if (
++                        not _is_user_chat_eligible(target)
++                        or (
++                            target is not None
++                            and target.profile is not None
++                            and target.profile.visibility != "PUBLIC"
++                        )
++                        or (
++                            target is not None
++                            and await has_active_chat_restriction_in_session(
++                                session, target.id, utc_now=utc_now
++                            )
++                        )
++                    ):
++                        error_to_raise = LookupError(
++                            "کاربر مورد نظر یافت نشد یا پروفایل او در دسترس نیست."
++                        )
++                    else:
++                        assert target is not None
++                        expiry_hours = await get_effective_direct_request_expiry_hours_in_session(
++                            session
++                        )
++                        expires_at = utc_now + timedelta(hours=expiry_hours)
+ 
+-            await session.refresh(direct_req)
++                        if requester.id == target.id:
++                            error_to_raise = ValueError(
++                                "امکان ارسال درخواست گفتگو به خودتان وجود ندارد."
++                            )
++                        elif await has_bidirectional_block(session, requester.id, target.id):
++                            error_to_raise = PermissionError(
++                                "امکان ارسال درخواست به این کاربر وجود ندارد."
++                            )
++                        else:
++                            # Check whether requester or target is currently in an active chat
++                            req_active = (
++                                await session.execute(
++                                    select(
++                                        exists().where(
++                                            ActiveChatParticipant.user_id == requester.id
++                                        )
++                                    )
++                                )
++                            ).scalar_one()
++                            if req_active:
++                                error_to_raise = RuntimeError(
++                                    "شما هم‌اکنون در یک گفتگوی فعال هستید."
++                                )
++                            else:
++                                tgt_active = (
++                                    await session.execute(
++                                        select(
++                                            exists().where(
++                                                ActiveChatParticipant.user_id == target.id
++                                            )
++                                        )
++                                    )
++                                ).scalar_one()
++                                if tgt_active:
++                                    error_to_raise = RuntimeError(
++                                        "کاربر مورد نظر در حال حاضر در گفتگوی دیگری مشغول است."
++                                    )
++                                else:
++                                    # Expire any stale pending request in this direction first
++                                    await session.execute(
++                                        update(DirectRequest)
++                                        .where(
++                                            DirectRequest.requester_id == requester.id,
++                                            DirectRequest.target_id == target.id,
++                                            DirectRequest.status == "PENDING",
++                                            DirectRequest.expires_at <= utc_now,
++                                        )
++                                        .values(status="EXPIRED")
++                                    )
++
++                                    # Check existing live pending request in the same direction
++                                    dup_res = await session.execute(
++                                        select(DirectRequest.id).where(
++                                            DirectRequest.requester_id == requester.id,
++                                            DirectRequest.target_id == target.id,
++                                            DirectRequest.status == "PENDING",
++                                            DirectRequest.expires_at > utc_now,
++                                        )
++                                    )
++                                    if dup_res.scalar_one_or_none() is not None:
++                                        error_to_raise = ValueError(
++                                            "شما قبلاً یک درخواست در انتظار برای این کاربر "
++                                            "ارسال کرده‌اید."
++                                        )
++                                    else:
++                                        requester.last_activity_at = utc_now
++                                        direct_req = DirectRequest(
++                                            requester_id=requester.id,
++                                            target_id=target.id,
++                                            status="PENDING",
++                                            expires_at=expires_at,
++                                            created_at=utc_now,
++                                        )
++                                        try:
++                                            async with session.begin_nested():
++                                                session.add(direct_req)
++                                                await session.flush()
++                                        except IntegrityError:
++                                            error_to_raise = ValueError(
++                                                "درخواست در انتظار تکراری برای این کاربر وجود دارد."
++                                            )
++                                        else:
++                                            await session.refresh(direct_req)
++                                            send_result = DirectRequestSendResult(
++                                                request_id=direct_req.id,
++                                                target_telegram_id=target.telegram_user_id,
++                                                requester_profile=_user_to_public_dto(requester),
++                                                target_profile=_user_to_public_dto(target),
++                                                expires_at=direct_req.expires_at,
++                                            )
+ 
+-            return DirectRequestSendResult(
+-                request_id=direct_req.id,
+-                target_telegram_id=target.telegram_user_id,
+-                requester_profile=_user_to_public_dto(requester),
+-                target_profile=_user_to_public_dto(target),
+-                expires_at=direct_req.expires_at,
+-            )
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert send_result is not None
++        return send_result
+ 
+     async def respond_to_direct_request(
+         self,
+@@ -344,77 +379,80 @@ class DirectRequestService:
+                 )
+                 if active_rows:
+                     if target.id in active_rows:
+-                        raise RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
+-                    raise RuntimeError("کاربر درخواست‌دهنده در حال حاضر در گفتگوی دیگری مشغول است.")
+-
+-                # Transition DirectRequest -> ACCEPTED and flush so composite FK is satisfied
+-                direct_req.status = "ACCEPTED"
+-                direct_req.responded_at = utc_now
+-                await session.flush()
++                        error_to_raise = RuntimeError("شما هم‌اکنون در یک گفتگوی فعال هستید.")
++                    else:
++                        error_to_raise = RuntimeError(
++                            "کاربر درخواست‌دهنده در حال حاضر در گفتگوی دیگری مشغول است."
++                        )
++                else:
++                    # Transition DirectRequest -> ACCEPTED and flush so composite FK is satisfied
++                    direct_req.status = "ACCEPTED"
++                    direct_req.responded_at = utc_now
++                    await session.flush()
+ 
+-                # Cancel any reverse pending request between the same pair
+-                await session.execute(
+-                    update(DirectRequest)
+-                    .where(
+-                        DirectRequest.requester_id == target.id,
+-                        DirectRequest.target_id == requester.id,
+-                        DirectRequest.status == "PENDING",
++                    # Cancel any reverse pending request between the same pair
++                    await session.execute(
++                        update(DirectRequest)
++                        .where(
++                            DirectRequest.requester_id == target.id,
++                            DirectRequest.target_id == requester.id,
++                            DirectRequest.status == "PENDING",
++                        )
++                        .values(status="CANCELLED", responded_at=utc_now)
+                     )
+-                    .values(status="CANCELLED", responded_at=utc_now)
+-                )
+ 
+-                chat_id = uuid.uuid4()
+-                chat_session = ChatSession(
+-                    id=chat_id,
+-                    chat_type="DIRECT",
+-                    direct_request_id=direct_req.id,
+-                    direct_request_status="ACCEPTED",
+-                    participant_one_id=direct_req.requester_id,
+-                    participant_two_id=direct_req.target_id,
+-                    status="ACTIVE",
+-                    participant_one_sent_msg=False,
+-                    participant_two_sent_msg=False,
+-                    is_charged=False,
+-                    created_at=utc_now,
+-                    started_at=utc_now,
+-                )
+-                session.add(chat_session)
+-                await session.flush()
++                    chat_id = uuid.uuid4()
++                    chat_session = ChatSession(
++                        id=chat_id,
++                        chat_type="DIRECT",
++                        direct_request_id=direct_req.id,
++                        direct_request_status="ACCEPTED",
++                        participant_one_id=direct_req.requester_id,
++                        participant_two_id=direct_req.target_id,
++                        status="ACTIVE",
++                        participant_one_sent_msg=False,
++                        participant_two_sent_msg=False,
++                        is_charged=False,
++                        created_at=utc_now,
++                        started_at=utc_now,
++                    )
++                    session.add(chat_session)
++                    await session.flush()
+ 
+-                try:
+-                    async with session.begin_nested():
+-                        session.add_all(
+-                            [
+-                                ActiveChatParticipant(
+-                                    user_id=requester.id,
+-                                    chat_id=chat_id,
+-                                    joined_at=utc_now,
+-                                ),
+-                                ActiveChatParticipant(
+-                                    user_id=target.id,
+-                                    chat_id=chat_id,
+-                                    joined_at=utc_now,
+-                                ),
+-                            ]
+-                        )
+-                        await session.flush()
+-                except IntegrityError as exc:
+-                    raise RuntimeError("امکان شروع هم‌زمان دو گفتگوی فعال وجود ندارد.") from exc
++                    try:
++                        async with session.begin_nested():
++                            session.add_all(
++                                [
++                                    ActiveChatParticipant(
++                                        user_id=requester.id,
++                                        chat_id=chat_id,
++                                        joined_at=utc_now,
++                                    ),
++                                    ActiveChatParticipant(
++                                        user_id=target.id,
++                                        chat_id=chat_id,
++                                        joined_at=utc_now,
++                                    ),
++                                ]
++                            )
++                            await session.flush()
++                    except IntegrityError as exc:
++                        raise RuntimeError("امکان شروع هم‌زمان دو گفتگوی فعال وجود ندارد.") from exc
+ 
+-                await ensure_bilateral_connections(
+-                    session, requester.id, target.id, utc_now=utc_now
+-                )
+-                await session.flush()
++                    await ensure_bilateral_connections(
++                        session, requester.id, target.id, utc_now=utc_now
++                    )
++                    await session.flush()
+ 
+-                return DirectRequestDecisionResult(
+-                    request_id=direct_req.id,
+-                    status="ACCEPTED",
+-                    chat_session_id=chat_id,
+-                    requester_telegram_id=requester.telegram_user_id,
+-                    target_telegram_id=target.telegram_user_id,
+-                    requester_profile=_user_to_public_dto(requester),
+-                    target_profile=_user_to_public_dto(target),
+-                )
++                    return DirectRequestDecisionResult(
++                        request_id=direct_req.id,
++                        status="ACCEPTED",
++                        chat_session_id=chat_id,
++                        requester_telegram_id=requester.telegram_user_id,
++                        target_telegram_id=target.telegram_user_id,
++                        requester_profile=_user_to_public_dto(requester),
++                        target_profile=_user_to_public_dto(target),
++                    )
+ 
+         if error_to_raise is not None:
+             raise error_to_raise
+diff --git a/src/app/modules/chat/session_service.py b/src/app/modules/chat/session_service.py
+index 6a4633e..bb9ffa1 100644
+--- a/src/app/modules/chat/session_service.py
++++ b/src/app/modules/chat/session_service.py
+@@ -224,6 +224,9 @@ class ChatService:
+         content_hash = hashlib.sha256(hash_source.encode("utf-8")).hexdigest()
+         utc_now = now_utc()
+ 
++        error_to_raise: Exception | None = None
++        result: RelayMessageResult | None = None
++
+         async with self._db_manager.session() as session:
+             if norm_type == "VIDEO":
+                 effective_video_limit = await get_effective_video_size_limit_in_session(session)
+@@ -257,130 +260,157 @@ class ChatService:
+                 )
+             ).scalar_one_or_none()
+             if chat is None or chat.status != "ACTIVE":
+-                raise LookupError("این گفتگو دیگر فعال نیست.")
+-
+-            if sender_user_id == chat.participant_one_id:
+-                recipient_id = chat.participant_two_id
+-                sender_is_p1 = True
+-            elif sender_user_id == chat.participant_two_id:
+-                recipient_id = chat.participant_one_id
+-                sender_is_p1 = False
+-            else:
+-                raise PermissionError("شما عضو این گفتگو نیستید.")
+-
+-            users_res = await session.execute(
+-                select(User).where(User.id.in_([sender_user_id, recipient_id]))
+-            )
+-            users_map = {u.id: u for u in users_res.scalars().all()}
+-            sender_user = users_map.get(sender_user_id)
+-            recipient_user = users_map.get(recipient_id)
+-
+-            if sender_user is not None:
+-                await reconcile_user_suspension_in_session(session, sender_user, utc_now=utc_now)
+-            if recipient_user is not None:
+-                await reconcile_user_suspension_in_session(session, recipient_user, utc_now=utc_now)
+-
+-            sender_restricted = (
+-                sender_user is not None
+-                and await has_active_chat_restriction_in_session(
+-                    session, sender_user.id, utc_now=utc_now
+-                )
+-            )
+-            recipient_restricted = (
+-                recipient_user is not None
+-                and await has_active_chat_restriction_in_session(
+-                    session, recipient_user.id, utc_now=utc_now
+-                )
+-            )
+-
+-            if (
+-                sender_user is None
+-                or recipient_user is None
+-                or sender_user.status != "ACTIVE"
+-                or recipient_user.status != "ACTIVE"
+-                or sender_restricted
+-                or recipient_restricted
+-            ):
+-                chat.status = "ENDED"
+-                chat.end_reason = (
+-                    "REPORTED" if (sender_restricted or recipient_restricted) else "PARTNER_LEFT"
+-                )
+-                chat.ended_at = utc_now
+                 await session.execute(
+-                    delete(ActiveChatParticipant).where(ActiveChatParticipant.chat_id == chat.id)
++                    delete(ActiveChatParticipant).where(
++                        ActiveChatParticipant.chat_id == part.chat_id
++                    )
+                 )
+-                if (
+-                    chat.participant_one_sent_msg
+-                    and chat.participant_two_sent_msg
+-                    and not chat.is_charged
+-                ):
+-                    await ChatSettlementService(
+-                        self._db_manager, self._settings
+-                    ).settle_chat_in_session(session, chat, utc_now=utc_now)
+                 await session.flush()
+-                if sender_user is None or sender_user.status != "ACTIVE" or sender_restricted:
+-                    raise PermissionError("دسترسی گفتگوی شما محدود شده است.")
+-                raise RuntimeError("حساب کاربری طرف مقابل غیرفعال است و گفتگو پایان یافت.")
+-
+-            if await has_bidirectional_block(session, sender_user_id, recipient_id):
+-                chat.status = "ENDED"
+-                chat.end_reason = "BLOCKED"
+-                chat.ended_at = utc_now
+-                await session.execute(
+-                    delete(ActiveChatParticipant).where(ActiveChatParticipant.chat_id == chat.id)
++                error_to_raise = LookupError("این گفتگو دیگر فعال نیست.")
++            else:
++                if sender_user_id == chat.participant_one_id:
++                    recipient_id = chat.participant_two_id
++                    sender_is_p1 = True
++                elif sender_user_id == chat.participant_two_id:
++                    recipient_id = chat.participant_one_id
++                    sender_is_p1 = False
++                else:
++                    raise PermissionError("شما عضو این گفتگو نیستید.")
++
++                users_res = await session.execute(
++                    select(User).where(User.id.in_([sender_user_id, recipient_id]))
+                 )
+-                if (
+-                    chat.participant_one_sent_msg
+-                    and chat.participant_two_sent_msg
+-                    and not chat.is_charged
+-                ):
+-                    await ChatSettlementService(
+-                        self._db_manager, self._settings
+-                    ).settle_chat_in_session(session, chat, utc_now=utc_now)
+-                await session.flush()
+-                raise PermissionError("به دلیل مسدودسازی، این گفتگو پایان یافته است.")
++                users_map = {u.id: u for u in users_res.scalars().all()}
++                sender_user = users_map.get(sender_user_id)
++                recipient_user = users_map.get(recipient_id)
+ 
+-            msg_record = ChatMessage(
+-                chat_id=chat.id,
+-                sender_id=sender_user_id,
+-                recipient_id=recipient_id,
+-                message_type=norm_type,
+-                content_hash=content_hash,
+-                telegram_file_id=telegram_file_id,
+-                file_size_bytes=file_size_bytes,
+-                duration_seconds=duration_seconds,
+-                created_at=utc_now,
+-                expires_at=expires_at,
+-            )
+-            session.add(msg_record)
+-
+-            sender_first_flag_set = False
+-            if sender_is_p1 and not chat.participant_one_sent_msg:
+-                chat.participant_one_sent_msg = True
+-                sender_first_flag_set = True
+-            elif not sender_is_p1 and not chat.participant_two_sent_msg:
+-                chat.participant_two_sent_msg = True
+-                sender_first_flag_set = True
++                if sender_user is not None:
++                    await reconcile_user_suspension_in_session(
++                        session, sender_user, utc_now=utc_now
++                    )
++                if recipient_user is not None:
++                    await reconcile_user_suspension_in_session(
++                        session, recipient_user, utc_now=utc_now
++                    )
+ 
+-            both_sent = bool(chat.participant_one_sent_msg and chat.participant_two_sent_msg)
++                sender_restricted = (
++                    sender_user is not None
++                    and await has_active_chat_restriction_in_session(
++                        session, sender_user.id, utc_now=utc_now
++                    )
++                )
++                recipient_restricted = (
++                    recipient_user is not None
++                    and await has_active_chat_restriction_in_session(
++                        session, recipient_user.id, utc_now=utc_now
++                    )
++                )
+ 
+-            # Settlement executes after Telegram delivery succeeds (or on chat end)
+-            sender_user.last_activity_at = utc_now
++                if (
++                    sender_user is None
++                    or recipient_user is None
++                    or sender_user.status != "ACTIVE"
++                    or recipient_user.status != "ACTIVE"
++                    or sender_restricted
++                    or recipient_restricted
++                ):
++                    chat.status = "ENDED"
++                    chat.end_reason = (
++                        "REPORTED"
++                        if (sender_restricted or recipient_restricted)
++                        else "PARTNER_LEFT"
++                    )
++                    chat.ended_at = utc_now
++                    await session.execute(
++                        delete(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat.id
++                        )
++                    )
++                    if (
++                        chat.participant_one_sent_msg
++                        and chat.participant_two_sent_msg
++                        and not chat.is_charged
++                    ):
++                        await ChatSettlementService(
++                            self._db_manager, self._settings
++                        ).settle_chat_in_session(session, chat, utc_now=utc_now)
++                    await session.flush()
++                    if sender_user is None or sender_user.status != "ACTIVE" or sender_restricted:
++                        error_to_raise = PermissionError("دسترسی گفتگوی شما محدود شده است.")
++                    else:
++                        error_to_raise = RuntimeError(
++                            "حساب کاربری طرف مقابل غیرفعال است و گفتگو پایان یافت."
++                        )
++                elif await has_bidirectional_block(session, sender_user_id, recipient_id):
++                    chat.status = "ENDED"
++                    chat.end_reason = "BLOCKED"
++                    chat.ended_at = utc_now
++                    await session.execute(
++                        delete(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat.id
++                        )
++                    )
++                    if (
++                        chat.participant_one_sent_msg
++                        and chat.participant_two_sent_msg
++                        and not chat.is_charged
++                    ):
++                        await ChatSettlementService(
++                            self._db_manager, self._settings
++                        ).settle_chat_in_session(session, chat, utc_now=utc_now)
++                    await session.flush()
++                    error_to_raise = PermissionError(
++                        "به دلیل مسدودسازی، این گفتگو پایان یافته است."
++                    )
++                else:
++                    msg_record = ChatMessage(
++                        chat_id=chat.id,
++                        sender_id=sender_user_id,
++                        recipient_id=recipient_id,
++                        message_type=norm_type,
++                        content_hash=content_hash,
++                        telegram_file_id=telegram_file_id,
++                        file_size_bytes=file_size_bytes,
++                        duration_seconds=duration_seconds,
++                        created_at=utc_now,
++                        expires_at=expires_at,
++                    )
++                    session.add(msg_record)
++
++                    sender_first_flag_set = False
++                    if sender_is_p1 and not chat.participant_one_sent_msg:
++                        chat.participant_one_sent_msg = True
++                        sender_first_flag_set = True
++                    elif not sender_is_p1 and not chat.participant_two_sent_msg:
++                        chat.participant_two_sent_msg = True
++                        sender_first_flag_set = True
++
++                    both_sent = bool(
++                        chat.participant_one_sent_msg and chat.participant_two_sent_msg
++                    )
+ 
+-            await session.flush()
+-            await session.refresh(msg_record)
++                    # Settlement executes after Telegram delivery succeeds (or on chat end)
++                    sender_user.last_activity_at = utc_now
++
++                    await session.flush()
++                    await session.refresh(msg_record)
++
++                    result = RelayMessageResult(
++                        message_id=msg_record.id,
++                        chat_id=chat.id,
++                        recipient_telegram_id=recipient_user.telegram_user_id,
++                        message_type=norm_type,
++                        text=text_content,
++                        telegram_file_id=telegram_file_id,
++                        caption=caption,
++                        sender_first_message_flag_set=sender_first_flag_set,
++                        both_participants_sent=both_sent,
++                    )
+ 
+-            return RelayMessageResult(
+-                message_id=msg_record.id,
+-                chat_id=chat.id,
+-                recipient_telegram_id=recipient_user.telegram_user_id,
+-                message_type=norm_type,
+-                text=text_content,
+-                telegram_file_id=telegram_file_id,
+-                caption=caption,
+-                sender_first_message_flag_set=sender_first_flag_set,
+-                both_participants_sent=both_sent,
+-            )
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert result is not None
++        return result
+ 
+     async def revert_first_message_flag(self, chat_id: uuid.UUID, sender_user_id: int) -> None:
+         """Revert sender's first-message flag if Telegram delivery of that message failed."""
+diff --git a/src/app/modules/matching/service.py b/src/app/modules/matching/service.py
+index 56de06d..b5fd470 100644
+--- a/src/app/modules/matching/service.py
++++ b/src/app/modules/matching/service.py
+@@ -131,6 +131,10 @@ class RandomMatchService:
+         utc_now = now_utc()
+ 
+         # 1. Validate seeker eligibility, completed profile, and not in active chat
++        validation_error: PermissionError | None = None
++        should_remove_from_queue = False
++        already_in_chat = False
++
+         async with self._db_manager.session() as session:
+             seeker = (
+                 await session.execute(
+@@ -149,27 +153,35 @@ class RandomMatchService:
+                 or seeker.profile is None
+                 or seeker.profile.completion_status != "COMPLETED"
+             ):
+-                await self._queue_remove(user_id)
+-                raise PermissionError(
++                should_remove_from_queue = True
++                validation_error = PermissionError(
+                     "برای استفاده از گفتگوی تصادفی باید حساب فعال و پروفایل تکمیل‌شده داشته باشید."
+                 )
+-
+-            if await has_active_chat_restriction_in_session(session, seeker.id, utc_now=utc_now):
+-                await self._queue_remove(user_id)
+-                raise PermissionError("دسترسی گفتگوی شما توسط تیم نظارت محدود شده است.")
+-
+-            in_chat = (
+-                await session.execute(
+-                    select(exists().where(ActiveChatParticipant.user_id == user_id))
++            elif await has_active_chat_restriction_in_session(session, seeker.id, utc_now=utc_now):
++                should_remove_from_queue = True
++                validation_error = PermissionError(
++                    "دسترسی گفتگوی شما توسط تیم نظارت محدود شده است."
+                 )
+-            ).scalar_one()
+-            if in_chat:
+-                await self._queue_remove(user_id)
+-                return MatchResult(status="ALREADY_IN_CHAT")
+-
+-            seeker.last_activity_at = utc_now
+-            seeker_dto = _user_to_public_dto(seeker)
+-            seeker_prefs = preferences_model_to_dto(seeker.id, seeker.preferences)
++            else:
++                in_chat = (
++                    await session.execute(
++                        select(exists().where(ActiveChatParticipant.user_id == user_id))
++                    )
++                ).scalar_one()
++                if in_chat:
++                    should_remove_from_queue = True
++                    already_in_chat = True
++                else:
++                    seeker.last_activity_at = utc_now
++                    seeker_dto = _user_to_public_dto(seeker)
++                    seeker_prefs = preferences_model_to_dto(seeker.id, seeker.preferences)
++
++        if should_remove_from_queue:
++            await self._queue_remove(user_id)
++        if validation_error is not None:
++            raise validation_error
++        if already_in_chat:
++            return MatchResult(status="ALREADY_IN_CHAT")
+ 
+         # 2. Fetch candidate queue entries (FIFO ordered)
+         now_ts = time.time()
+@@ -350,6 +362,8 @@ class RandomMatchService:
+         first_id = min(seeker_id, partner_id)
+         second_id = max(seeker_id, partner_id)
+ 
++        error_to_raise: Exception | None = None
++        remove_seeker_from_queue = False
+         try:
+             async with self._db_manager.session() as session:
+                 users_res = await session.execute(
+@@ -382,95 +396,103 @@ class RandomMatchService:
+                 if await has_active_chat_restriction_in_session(
+                     session, seeker.id, utc_now=utc_now
+                 ):
+-                    await self._queue_remove(seeker.id)
+-                    raise PermissionError("دسترسی گفتگوی شما توسط تیم نظارت محدود شده است.")
+-
+-                if await has_active_chat_restriction_in_session(
++                    remove_seeker_from_queue = True
++                    error_to_raise = PermissionError(
++                        "دسترسی گفتگوی شما توسط تیم نظارت محدود شده است."
++                    )
++                elif await has_active_chat_restriction_in_session(
+                     session, partner.id, utc_now=utc_now
+                 ):
+                     await self._queue_remove(partner.id)
+                     return None
+-
+-                if await has_bidirectional_block(session, seeker.id, partner.id):
++                elif await has_bidirectional_block(session, seeker.id, partner.id):
+                     return None
+-
+-                active_rows = set(
+-                    (
+-                        await session.execute(
+-                            select(ActiveChatParticipant.user_id).where(
+-                                ActiveChatParticipant.user_id.in_([seeker.id, partner.id])
++                else:
++                    active_rows = set(
++                        (
++                            await session.execute(
++                                select(ActiveChatParticipant.user_id).where(
++                                    ActiveChatParticipant.user_id.in_([seeker.id, partner.id])
++                                )
+                             )
+                         )
++                        .scalars()
++                        .all()
+                     )
+-                    .scalars()
+-                    .all()
+-                )
+-                if seeker.id in active_rows:
+-                    return MatchResult(status="ALREADY_IN_CHAT")
+-                if partner.id in active_rows:
+-                    await self._queue_remove(partner.id)
+-                    return None
++                    if seeker.id in active_rows:
++                        return MatchResult(status="ALREADY_IN_CHAT")
++                    if partner.id in active_rows:
++                        await self._queue_remove(partner.id)
++                        return None
++
++                if error_to_raise is None:
++                    # Re-verify mutual compatibility under lock
++                    seeker_dto = _user_to_public_dto(seeker)
++                    partner_dto = _user_to_public_dto(partner)
++                    partner_prefs_obj = (
++                        await session.execute(
++                            select(UserPreferences).where(UserPreferences.user_id == partner.id)
++                        )
++                    ).scalar_one_or_none()
++                    partner_prefs = preferences_model_to_dto(partner.id, partner_prefs_obj)
+ 
+-                # Re-verify mutual compatibility under lock
+-                seeker_dto = _user_to_public_dto(seeker)
+-                partner_dto = _user_to_public_dto(partner)
+-                partner_prefs_obj = (
+-                    await session.execute(
+-                        select(UserPreferences).where(UserPreferences.user_id == partner.id)
++                    if not is_mutual_match(
++                        seeker_prefs,
++                        seeker_dto,
++                        partner_prefs,
++                        partner_dto,
++                        allow_relaxed=used_relaxed,
++                        now_ts=utc_now,
++                    ):
++                        return None
++
++                    chat_id = uuid.uuid4()
++                    chat_session = ChatSession(
++                        id=chat_id,
++                        chat_type="RANDOM",
++                        direct_request_id=None,
++                        direct_request_status=None,
++                        participant_one_id=partner.id,
++                        participant_two_id=seeker.id,
++                        status="ACTIVE",
++                        participant_one_sent_msg=False,
++                        participant_two_sent_msg=False,
++                        is_charged=False,
++                        created_at=utc_now,
++                        started_at=utc_now,
+                     )
+-                ).scalar_one_or_none()
+-                partner_prefs = preferences_model_to_dto(partner.id, partner_prefs_obj)
+-
+-                if not is_mutual_match(
+-                    seeker_prefs,
+-                    seeker_dto,
+-                    partner_prefs,
+-                    partner_dto,
+-                    allow_relaxed=used_relaxed,
+-                    now_ts=utc_now,
+-                ):
+-                    return None
+-
+-                chat_id = uuid.uuid4()
+-                chat_session = ChatSession(
+-                    id=chat_id,
+-                    chat_type="RANDOM",
+-                    direct_request_id=None,
+-                    direct_request_status=None,
+-                    participant_one_id=partner.id,
+-                    participant_two_id=seeker.id,
+-                    status="ACTIVE",
+-                    participant_one_sent_msg=False,
+-                    participant_two_sent_msg=False,
+-                    is_charged=False,
+-                    created_at=utc_now,
+-                    started_at=utc_now,
+-                )
+-                session.add(chat_session)
+-                await session.flush()
+-
+-                session.add_all(
+-                    [
+-                        ActiveChatParticipant(
+-                            user_id=partner.id, chat_id=chat_id, joined_at=utc_now
+-                        ),
+-                        ActiveChatParticipant(
+-                            user_id=seeker.id, chat_id=chat_id, joined_at=utc_now
+-                        ),
+-                    ]
+-                )
+-                await ensure_bilateral_connections(session, seeker.id, partner.id, utc_now=utc_now)
+-                await session.flush()
+-
+-                return MatchResult(
+-                    status="MATCHED",
+-                    chat_session_id=chat_id,
+-                    seeker_telegram_id=seeker.telegram_user_id,
+-                    partner_telegram_id=partner.telegram_user_id,
+-                    seeker_profile=seeker_dto,
+-                    partner_profile=partner_dto,
+-                    matched_via_relaxed=used_relaxed,
+-                )
++                    session.add(chat_session)
++                    await session.flush()
++
++                    session.add_all(
++                        [
++                            ActiveChatParticipant(
++                                user_id=partner.id, chat_id=chat_id, joined_at=utc_now
++                            ),
++                            ActiveChatParticipant(
++                                user_id=seeker.id, chat_id=chat_id, joined_at=utc_now
++                            ),
++                        ]
++                    )
++                    await ensure_bilateral_connections(
++                        session, seeker.id, partner.id, utc_now=utc_now
++                    )
++                    await session.flush()
++
++                    return MatchResult(
++                        status="MATCHED",
++                        chat_session_id=chat_id,
++                        seeker_telegram_id=seeker.telegram_user_id,
++                        partner_telegram_id=partner.telegram_user_id,
++                        seeker_profile=seeker_dto,
++                        partner_profile=partner_dto,
++                        matched_via_relaxed=used_relaxed,
++                    )
++            if remove_seeker_from_queue:
++                await self._queue_remove(seeker_id)
++            if error_to_raise is not None:
++                raise error_to_raise
++            return None
+         except IntegrityError:
+             # Concurrency collision on ActiveChatParticipant PK: re-check seeker status
+             async with self._db_manager.session() as session:
+diff --git a/src/app/modules/moderation/service.py b/src/app/modules/moderation/service.py
+index 726e28d..4ab513c 100644
+--- a/src/app/modules/moderation/service.py
++++ b/src/app/modules/moderation/service.py
+@@ -82,6 +82,9 @@ class ReportService:
+         clean_desc = validate_report_description(description)
+         utc_now = now_utc()
+ 
++        error_to_raise: Exception | None = None
++        report_result: ReportSubmissionResult | None = None
++
+         async with self._db_manager.session() as session:
+             reporter = (
+                 await session.execute(select(User).where(User.id == reporter_user_id))
+@@ -90,139 +93,170 @@ class ReportService:
+                 raise PermissionError("حساب کاربری گزارش‌دهنده یافت نشد.")
+             await reconcile_user_suspension_in_session(session, reporter, utc_now=utc_now)
+             if reporter.status != "ACTIVE" or not reporter.age_18_plus_declared:
+-                raise PermissionError("فقط کاربران فعال و تأییدشده مجاز به ثبت گزارش هستند.")
+-
+-            target: User | None = None
+-            if reported_user_id is not None:
+-                target = (
+-                    await session.execute(
+-                        select(User).where(User.id == reported_user_id, User.status != "DELETED")
+-                    )
+-                ).scalar_one_or_none()
+-            elif reported_public_id and reported_public_id.strip():
+-                target = (
+-                    await session.execute(
+-                        select(User).where(
+-                            User.public_id == reported_public_id.strip(),
+-                            User.status != "DELETED",
+-                        )
+-                    )
+-                ).scalar_one_or_none()
++                error_to_raise = PermissionError(
++                    "فقط کاربران فعال و تأییدشده مجاز به ثبت گزارش هستند."
++                )
+             else:
+-                raise ValueError("شناسه کاربر گزارش‌شده مشخص نشده است.")
+-
+-            if target is None:
+-                raise LookupError("کاربر مورد نظر یافت نشد.")
+-            if target.id == reporter.id:
+-                raise ValueError("امکان ثبت گزارش علیه خودتان وجود ندارد.")
+-
+-            resolved_chat_id = chat_session_id
+-            resolved_msg: ChatMessage | None = None
+-
+-            if reported_message_id is not None:
+-                resolved_msg = (
+-                    await session.execute(
+-                        select(ChatMessage).where(ChatMessage.id == reported_message_id)
+-                    )
+-                ).scalar_one_or_none()
+-                if resolved_msg is None:
+-                    raise LookupError("پیام مورد نظر برای گزارش یافت نشد.")
+-                if resolved_chat_id is not None and resolved_msg.chat_id != resolved_chat_id:
+-                    raise ValueError("پیام انتخاب‌شده متعلق به این جلسه گفتگو نیست.")
+-                resolved_chat_id = resolved_msg.chat_id
+-                if {resolved_msg.sender_id, resolved_msg.recipient_id} != {reporter.id, target.id}:
+-                    raise PermissionError("شما مجاز به گزارش پیام متعلق به گفتگوی دیگران نیستید.")
+-
+-            if resolved_chat_id is not None:
+-                chat = (
+-                    await session.execute(
+-                        select(ChatSession).where(ChatSession.id == resolved_chat_id)
++                target: User | None = None
++                if reported_user_id is not None:
++                    target = (
++                        await session.execute(
++                            select(User).where(
++                                User.id == reported_user_id,
++                                User.status != "DELETED",
++                            )
++                        )
++                    ).scalar_one_or_none()
++                elif reported_public_id and reported_public_id.strip():
++                    target = (
++                        await session.execute(
++                            select(User).where(
++                                User.public_id == reported_public_id.strip(),
++                                User.status != "DELETED",
++                            )
++                        )
++                    ).scalar_one_or_none()
++                else:
++                    error_to_raise = ValueError("شناسه کاربر گزارش‌شده مشخص نشده است.")
++
++                if error_to_raise is None:
++                    if target is None:
++                        error_to_raise = LookupError("کاربر مورد نظر یافت نشد.")
++                    elif target.id == reporter.id:
++                        error_to_raise = ValueError("امکان ثبت گزارش علیه خودتان وجود ندارد.")
++
++                resolved_chat_id = chat_session_id
++                resolved_msg: ChatMessage | None = None
++
++                if error_to_raise is None and reported_message_id is not None:
++                    assert target is not None
++                    resolved_msg = (
++                        await session.execute(
++                            select(ChatMessage).where(ChatMessage.id == reported_message_id)
++                        )
++                    ).scalar_one_or_none()
++                    if resolved_msg is None:
++                        error_to_raise = LookupError("پیام مورد نظر برای گزارش یافت نشد.")
++                    elif resolved_chat_id is not None and resolved_msg.chat_id != resolved_chat_id:
++                        error_to_raise = ValueError("پیام انتخاب‌شده متعلق به این جلسه گفتگو نیست.")
++                    else:
++                        resolved_chat_id = resolved_msg.chat_id
++                        if {resolved_msg.sender_id, resolved_msg.recipient_id} != {
++                            reporter.id,
++                            target.id,
++                        }:
++                            error_to_raise = PermissionError(
++                                "شما مجاز به گزارش پیام متعلق به گفتگوی دیگران نیستید."
++                            )
++
++                if error_to_raise is None and resolved_chat_id is not None:
++                    assert target is not None
++                    chat = (
++                        await session.execute(
++                            select(ChatSession).where(ChatSession.id == resolved_chat_id)
++                        )
++                    ).scalar_one_or_none()
++                    if chat is None:
++                        error_to_raise = LookupError("جلسه گفتگوی مورد نظر یافت نشد.")
++                    elif {chat.participant_one_id, chat.participant_two_id} != {
++                        reporter.id,
++                        target.id,
++                    }:
++                        error_to_raise = PermissionError("شما عضو این جلسه گفتگو نیستید.")
++
++                if error_to_raise is None:
++                    assert target is not None
++                    try:
++                        await self._check_duplicate_or_flood(
++                            session,
++                            reporter_id=reporter.id,
++                            reported_user_id=target.id,
++                            chat_session_id=resolved_chat_id,
++                            utc_now=utc_now,
++                        )
++                    except (ValueError, RuntimeError) as exc:
++                        error_to_raise = exc
++
++                if error_to_raise is None:
++                    assert target is not None
++                    report = Report(
++                        reporter_id=reporter.id,
++                        reported_user_id=target.id,
++                        chat_session_id=resolved_chat_id,
++                        reported_message_id=resolved_msg.id if resolved_msg is not None else None,
++                        category=norm_category,
++                        description=clean_desc,
++                        status="PENDING",
++                        created_at=utc_now,
+                     )
+-                ).scalar_one_or_none()
+-                if chat is None:
+-                    raise LookupError("جلسه گفتگوی مورد نظر یافت نشد.")
+-                if {chat.participant_one_id, chat.participant_two_id} != {reporter.id, target.id}:
+-                    raise PermissionError("شما عضو این جلسه گفتگو نیستید.")
+-
+-            await self._check_duplicate_or_flood(
+-                session,
+-                reporter_id=reporter.id,
+-                reported_user_id=target.id,
+-                chat_session_id=resolved_chat_id,
+-                utc_now=utc_now,
+-            )
+-
+-            report = Report(
+-                reporter_id=reporter.id,
+-                reported_user_id=target.id,
+-                chat_session_id=resolved_chat_id,
+-                reported_message_id=resolved_msg.id if resolved_msg is not None else None,
+-                category=norm_category,
+-                description=clean_desc,
+-                status="PENDING",
+-                created_at=utc_now,
+-            )
+-            try:
+-                async with session.begin_nested():
+-                    session.add(report)
+-                    await session.flush()
+-            except IntegrityError as exc:
+-                raise ValueError("امکان ثبت گزارش تکراری برای این کاربر وجود ندارد.") from exc
+-
+-            await session.refresh(report)
+-
+-            holds_created = 0
+-            if resolved_chat_id is not None:
+-                holds_created = await self._create_user_report_evidence_holds(
+-                    session,
+-                    report=report,
+-                    chat_session_id=resolved_chat_id,
+-                    reported_user_id=target.id,
+-                    specific_message=resolved_msg,
+-                    utc_now=utc_now,
+-                )
+-
+-            (
+-                escalation_triggered,
+-                escalation_id,
+-                distinct_reporters_30d,
+-                admin_telegram_ids,
+-            ) = await self._evaluate_threshold_escalation_in_session(
+-                session,
+-                target_user_id=target.id,
+-                trigger_report_id=report.id,
+-                utc_now=utc_now,
+-            )
++                    try:
++                        async with session.begin_nested():
++                            session.add(report)
++                            await session.flush()
++                    except IntegrityError:
++                        error_to_raise = ValueError(
++                            "امکان ثبت گزارش تکراری برای این کاربر وجود ندارد."
++                        )
++                    else:
++                        await session.refresh(report)
++
++                        holds_created = 0
++                        if resolved_chat_id is not None:
++                            holds_created = await self._create_user_report_evidence_holds(
++                                session,
++                                report=report,
++                                chat_session_id=resolved_chat_id,
++                                reported_user_id=target.id,
++                                specific_message=resolved_msg,
++                                utc_now=utc_now,
++                            )
++
++                        (
++                            escalation_triggered,
++                            escalation_id,
++                            distinct_reporters_30d,
++                            admin_telegram_ids,
++                        ) = await self._evaluate_threshold_escalation_in_session(
++                            session,
++                            target_user_id=target.id,
++                            trigger_report_id=report.id,
++                            utc_now=utc_now,
++                        )
+ 
+-            reporter.last_activity_at = utc_now
+-            await session.flush()
++                        reporter.last_activity_at = utc_now
++                        await session.flush()
++
++                        logger.info(
++                            "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s "
++                            "distinct_30d=%s escalation_triggered=%s escalation_id=%s",
++                            report.id,
++                            reporter.id,
++                            target.id,
++                            norm_category,
++                            holds_created,
++                            distinct_reporters_30d,
++                            escalation_triggered,
++                            escalation_id,
++                        )
+ 
+-            logger.info(
+-                "Submitted report_id=%s reporter=%s target=%s category=%s holds=%s "
+-                "distinct_30d=%s escalation_triggered=%s escalation_id=%s",
+-                report.id,
+-                reporter.id,
+-                target.id,
+-                norm_category,
+-                holds_created,
+-                distinct_reporters_30d,
+-                escalation_triggered,
+-                escalation_id,
+-            )
++                        report_result = ReportSubmissionResult(
++                            report_id=report.id,
++                            status=report.status,
++                            category=report.category,
++                            reported_public_id=target.public_id,
++                            chat_session_id=report.chat_session_id,
++                            evidence_holds_created=holds_created,
++                            created_at=as_utc(report.created_at),
++                            escalation_triggered=escalation_triggered,
++                            escalation_id=escalation_id,
++                            distinct_reporters_30d=distinct_reporters_30d,
++                            escalation_admin_telegram_ids=admin_telegram_ids,
++                        )
+ 
+-            return ReportSubmissionResult(
+-                report_id=report.id,
+-                status=report.status,
+-                category=report.category,
+-                reported_public_id=target.public_id,
+-                chat_session_id=report.chat_session_id,
+-                evidence_holds_created=holds_created,
+-                created_at=as_utc(report.created_at),
+-                escalation_triggered=escalation_triggered,
+-                escalation_id=escalation_id,
+-                distinct_reporters_30d=distinct_reporters_30d,
+-                escalation_admin_telegram_ids=admin_telegram_ids,
+-            )
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert report_result is not None
++        return report_result
+ 
+     async def record_escalation_alert_delivery(
+         self,
+diff --git a/src/app/modules/profiles/service.py b/src/app/modules/profiles/service.py
+index 7882cab..77be271 100644
+--- a/src/app/modules/profiles/service.py
++++ b/src/app/modules/profiles/service.py
+@@ -204,6 +204,8 @@ class ProfileService:
+         new_value: str | int | None,
+     ) -> UserProfile:
+         """Update a specific field on the user's profile with validation."""
++        error_to_raise: Exception | None = None
++        updated_profile: UserProfile | None = None
+         async with self._db_manager.session() as session:
+             stmt = (
+                 select(UserProfile, User)
+@@ -218,27 +220,41 @@ class ProfileService:
+             profile, user = row
+             await reconcile_user_suspension_in_session(session, user)
+             if user.status != "ACTIVE":
+-                raise PermissionError("حساب کاربری شما غیرفعال یا تعلیق شده است.")
+-
+-            if field_name == "display_name":
+-                profile.display_name = validate_display_name(str(new_value) if new_value else "")
+-            elif field_name == "age":
+-                profile.age = validate_age(new_value)
+-            elif field_name == "gender":
+-                profile.gender = validate_gender(str(new_value) if new_value else "")
+-            elif field_name == "city":
+-                profile.city = validate_city(str(new_value) if new_value is not None else None)
+-            elif field_name == "bio":
+-                profile.bio = validate_bio(str(new_value) if new_value is not None else None)
++                error_to_raise = PermissionError("حساب کاربری شما غیرفعال یا تعلیق شده است.")
+             else:
+-                raise ValueError(f"فیلد نامعتبر: {field_name}")
+-
+-            profile.completion_status = compute_completion_status(
+-                profile.display_name, profile.age, profile.gender
+-            )
+-            profile.updated_at = now_utc()
+-
+-            await session.flush()
+-            await session.refresh(profile)
+-            logger.info("Updated profile %s field %s", profile.user_id, field_name)
+-            return profile
++                try:
++                    if field_name == "display_name":
++                        profile.display_name = validate_display_name(
++                            str(new_value) if new_value else ""
++                        )
++                    elif field_name == "age":
++                        profile.age = validate_age(new_value)
++                    elif field_name == "gender":
++                        profile.gender = validate_gender(str(new_value) if new_value else "")
++                    elif field_name == "city":
++                        profile.city = validate_city(
++                            str(new_value) if new_value is not None else None
++                        )
++                    elif field_name == "bio":
++                        profile.bio = validate_bio(
++                            str(new_value) if new_value is not None else None
++                        )
++                    else:
++                        raise ValueError(f"فیلد نامعتبر: {field_name}")
++                except ValueError as exc:
++                    error_to_raise = exc
++                else:
++                    profile.completion_status = compute_completion_status(
++                        profile.display_name, profile.age, profile.gender
++                    )
++                    profile.updated_at = now_utc()
++
++                    await session.flush()
++                    await session.refresh(profile)
++                    logger.info("Updated profile %s field %s", profile.user_id, field_name)
++                    updated_profile = profile
++
++        if error_to_raise is not None:
++            raise error_to_raise
++        assert updated_profile is not None
++        return updated_profile
+diff --git a/tests/integration/test_transaction_integrity.py b/tests/integration/test_transaction_integrity.py
+new file mode 100644
+index 0000000..b5c378a
+--- /dev/null
++++ b/tests/integration/test_transaction_integrity.py
+@@ -0,0 +1,465 @@
++"""Live PostgreSQL 16 regression tests for F-03 and sibling DB transaction integrity paths."""
++
++from __future__ import annotations
++
++import uuid
++from datetime import timedelta
++
++import pytest
++from sqlalchemy import func, select
++
++from src.app.config.settings import Settings
++from src.app.infrastructure.database.base import now_utc
++from src.app.infrastructure.database.session import DatabaseManager
++from src.app.modules.admin.schemas import AdminConflictError
++from src.app.modules.admin.service import AdminService
++from src.app.modules.chat.direct_requests import DirectRequestService
++from src.app.modules.chat.models import (
++    ActiveChatParticipant,
++    ChatMessage,
++    ChatSession,
++    DirectRequest,
++    UserBlock,
++)
++from src.app.modules.chat.session_service import ChatService
++from src.app.modules.matching.service import RandomMatchService
++from src.app.modules.moderation.models import ModerationAction
++from src.app.modules.profiles.service import ProfileData, ProfileService
++from src.app.modules.users.models import User
++from src.app.modules.users.service import UserService
++from src.app.modules.wallet.models import WalletLedger
++from src.app.modules.wallet.service import WalletService
++from src.app.modules.wallet.settlement import ChatSettlementService
++
++
++async def _seed_user(
++    db: DatabaseManager,
++    settings: Settings,
++    tg_id: int,
++    *,
++    name: str,
++    gender: str = "MALE",
++) -> User:
++    user, _ = await UserService(db).register_adult_user(tg_id, settings.business_timezone)
++    await ProfileService(db).create_profile(
++        tg_id,
++        ProfileData(display_name=name, age=26, gender=gender, city="تهران"),
++    )
++    return user
++
++
++async def _seed_active_chat(
++    db: DatabaseManager,
++    u1: User,
++    u2: User,
++    *,
++    p1_sent: bool = False,
++    p2_sent: bool = False,
++    chat_type: str = "RANDOM",
++) -> uuid.UUID:
++    chat_id = uuid.uuid4()
++    async with db.session() as session:
++        session.add(
++            ChatSession(
++                id=chat_id,
++                chat_type=chat_type,
++                participant_one_id=u1.id,
++                participant_two_id=u2.id,
++                status="ACTIVE",
++                participant_one_sent_msg=p1_sent,
++                participant_two_sent_msg=p2_sent,
++                is_charged=False,
++            )
++        )
++        await session.flush()
++        session.add_all(
++            [
++                ActiveChatParticipant(user_id=u1.id, chat_id=chat_id),
++                ActiveChatParticipant(user_id=u2.id, chat_id=chat_id),
++            ]
++        )
++    return chat_id
++
++
++@pytest.mark.asyncio
++async def test_restricted_sender_persists_termination_cleanup_and_single_settlement(
++    migrated_postgres_db: tuple[str, Settings],
++) -> None:
++    """F-03: Restricted sender raises PermissionError without rolling back termination."""
++    _, settings = migrated_postgres_db
++    no_free_settings = settings.model_copy(update={"DAILY_FREE_COINS_QUOTA": 0})
++    db = DatabaseManager(no_free_settings)
++    await db.initialize()
++
++    try:
++        u1 = await _seed_user(db, no_free_settings, 971001, name="فرستنده", gender="MALE")
++        u2 = await _seed_user(db, no_free_settings, 971002, name="گیرنده", gender="FEMALE")
++        admin = await _seed_user(db, no_free_settings, 971003, name="ادمین", gender="MALE")
++
++        w_svc = WalletService(db, no_free_settings)
++        await w_svc.credit_purchased_coins(u1.id, 5, idempotency_key="f03_u1_seed", reason="seed")
++        await w_svc.credit_purchased_coins(u2.id, 5, idempotency_key="f03_u2_seed", reason="seed")
++
++        # Both participants already sent messages and chat is eligible for settlement
++        chat_id = await _seed_active_chat(db, u1, u2, p1_sent=True, p2_sent=True)
++
++        # Insert active CHAT_RESTRICTION directly (simulating out-of-band/race restriction)
++        async with db.session() as session:
++            ts = now_utc()
++            session.add(
++                ModerationAction(
++                    user_id=u1.id,
++                    action_type="CHAT_RESTRICTION",
++                    moderator_id=admin.id,
++                    reason="Restricted during active chat",
++                    expires_at=ts + timedelta(hours=12),
++                    created_at=ts,
++                )
++            )
++
++        chat_svc = ChatService(db, no_free_settings)
++        with pytest.raises(PermissionError, match="محدود"):
++            await chat_svc.prepare_and_record_message(
++                sender_user_id=u1.id,
++                message_type="TEXT",
++                text_content="پیام تست بعد از محدودیت",
++            )
++
++        # Verify DB state WAS committed, NOT rolled back
++        async with db.session() as session:
++            cs = (
++                await session.execute(select(ChatSession).where(ChatSession.id == chat_id))
++            ).scalar_one()
++            assert cs.status == "ENDED"
++            assert cs.end_reason == "REPORTED"
++            assert cs.ended_at is not None
++            assert cs.is_charged is True
++            assert cs.charged_at is not None
++
++            remaining_parts = (
++                (
++                    await session.execute(
++                        select(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat_id
++                        )
++                    )
++                )
++                .scalars()
++                .all()
++            )
++            assert remaining_parts == []
++
++            msg_count = (
++                await session.execute(
++                    select(func.count(ChatMessage.id)).where(ChatMessage.chat_id == chat_id)
++                )
++            ).scalar_one()
++            assert msg_count == 0
++
++            settle_ledgers = (
++                await session.execute(
++                    select(func.count(WalletLedger.id)).where(
++                        WalletLedger.reference_id == str(chat_id)
++                    )
++                )
++            ).scalar_one()
++            assert settle_ledgers == 2
++
++        assert (await w_svc.get_wallet_balance(u1.id)).purchased_coins == 4
++        assert (await w_svc.get_wallet_balance(u2.id)).purchased_coins == 4
++
++        # Subsequent settlement or message send must NOT charge again
++        replay_settle = await ChatSettlementService(db, no_free_settings).settle_chat(
++            chat_id, auto_allocate_daily=False
++        )
++        assert replay_settle.status == "ALREADY_CHARGED"
++        assert (await w_svc.get_wallet_balance(u1.id)).purchased_coins == 4
++        assert (await w_svc.get_wallet_balance(u2.id)).purchased_coins == 4
++
++        with pytest.raises(LookupError):
++            await chat_svc.prepare_and_record_message(
++                sender_user_id=u2.id,
++                message_type="TEXT",
++                text_content="پیام بعدی",
++            )
++    finally:
++        await db.close()
++
++
++@pytest.mark.asyncio
++async def test_restricted_and_suspended_participants_commit_chat_termination(
++    migrated_postgres_db: tuple[str, Settings],
++) -> None:
++    """F-03: Restricted recipient and suspended/banned participants commit chat end & cleanup."""
++    _, settings = migrated_postgres_db
++    db = DatabaseManager(settings)
++    await db.initialize()
++
++    try:
++        u1 = await _seed_user(db, settings, 972001, name="کاربر اول", gender="MALE")
++        u2 = await _seed_user(db, settings, 972002, name="کاربر دوم", gender="FEMALE")
++        admin = await _seed_user(db, settings, 972003, name="ناظر", gender="MALE")
++
++        # Case 1: Recipient has active CHAT_RESTRICTION -> RuntimeError, end_reason='REPORTED'
++        chat_id_1 = await _seed_active_chat(db, u1, u2, p1_sent=False, p2_sent=False)
++        async with db.session() as session:
++            ts = now_utc()
++            session.add(
++                ModerationAction(
++                    user_id=u2.id,
++                    action_type="CHAT_RESTRICTION",
++                    moderator_id=admin.id,
++                    reason="Recipient restricted",
++                    expires_at=ts + timedelta(hours=6),
++                    created_at=ts,
++                )
++            )
++
++        chat_svc = ChatService(db, settings)
++        with pytest.raises(RuntimeError, match="غیرفعال"):
++            await chat_svc.prepare_and_record_message(
++                sender_user_id=u1.id,
++                message_type="TEXT",
++                text_content="سلام",
++            )
++
++        async with db.session() as session:
++            cs1 = (
++                await session.execute(select(ChatSession).where(ChatSession.id == chat_id_1))
++            ).scalar_one()
++            assert cs1.status == "ENDED"
++            assert cs1.end_reason == "REPORTED"
++            assert cs1.ended_at is not None
++            assert cs1.is_charged is False
++            parts1 = (
++                (
++                    await session.execute(
++                        select(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat_id_1
++                        )
++                    )
++                )
++                .scalars()
++                .all()
++            )
++            assert parts1 == []
++
++        # Case 2: Sender becomes SUSPENDED (non-expired) -> PermissionError, PARTNER_LEFT
++        u3 = await _seed_user(db, settings, 972004, name="کاربر سوم", gender="FEMALE")
++        chat_id_2 = await _seed_active_chat(db, u1, u3, p1_sent=True, p2_sent=False)
++        async with db.session() as session:
++            db_u1 = (await session.execute(select(User).where(User.id == u1.id))).scalar_one()
++            db_u1.status = "SUSPENDED"
++            db_u1.suspended_until = now_utc() + timedelta(hours=24)
++            db_u1.suspension_reason = "Temp suspension"
++
++        with pytest.raises(PermissionError, match="محدود"):
++            await chat_svc.prepare_and_record_message(
++                sender_user_id=u1.id,
++                message_type="TEXT",
++                text_content="تست تعلیق",
++            )
++
++        async with db.session() as session:
++            cs2 = (
++                await session.execute(select(ChatSession).where(ChatSession.id == chat_id_2))
++            ).scalar_one()
++            assert cs2.status == "ENDED"
++            assert cs2.end_reason == "PARTNER_LEFT"
++            assert cs2.ended_at is not None
++            parts2 = (
++                (
++                    await session.execute(
++                        select(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat_id_2
++                        )
++                    )
++                )
++                .scalars()
++                .all()
++            )
++            assert parts2 == []
++    finally:
++        await db.close()
++
++
++@pytest.mark.asyncio
++async def test_bidirectional_block_commits_chat_termination_and_single_settlement(
++    migrated_postgres_db: tuple[str, Settings],
++) -> None:
++    """F-03: Block in prepare_and_record_message commits ENDED/BLOCKED, cleanup, settlement."""
++    _, settings = migrated_postgres_db
++    no_free_settings = settings.model_copy(update={"DAILY_FREE_COINS_QUOTA": 0})
++    db = DatabaseManager(no_free_settings)
++    await db.initialize()
++
++    try:
++        u1 = await _seed_user(db, no_free_settings, 973001, name="آلیس", gender="FEMALE")
++        u2 = await _seed_user(db, no_free_settings, 973002, name="باب", gender="MALE")
++
++        w_svc = WalletService(db, no_free_settings)
++        await w_svc.credit_purchased_coins(u1.id, 4, idempotency_key="blk_u1", reason="seed")
++        await w_svc.credit_purchased_coins(u2.id, 4, idempotency_key="blk_u2", reason="seed")
++
++        chat_id = await _seed_active_chat(db, u1, u2, p1_sent=True, p2_sent=True)
++
++        # Insert UserBlock directly (simulating race/reverse block present while chat still ACTIVE)
++        async with db.session() as session:
++            session.add(
++                UserBlock(
++                    blocker_id=u2.id,
++                    blocked_id=u1.id,
++                    reason="test_block",
++                    created_at=now_utc(),
++                )
++            )
++
++        chat_svc = ChatService(db, no_free_settings)
++        with pytest.raises(PermissionError, match="مسدودسازی"):
++            await chat_svc.prepare_and_record_message(
++                sender_user_id=u1.id,
++                message_type="TEXT",
++                text_content="پیام بعد از بلاک",
++            )
++
++        async with db.session() as session:
++            cs = (
++                await session.execute(select(ChatSession).where(ChatSession.id == chat_id))
++            ).scalar_one()
++            assert cs.status == "ENDED"
++            assert cs.end_reason == "BLOCKED"
++            assert cs.ended_at is not None
++            assert cs.is_charged is True
++
++            parts = (
++                (
++                    await session.execute(
++                        select(ActiveChatParticipant).where(
++                            ActiveChatParticipant.chat_id == chat_id
++                        )
++                    )
++                )
++                .scalars()
++                .all()
++            )
++            assert parts == []
++
++            msg_count = (
++                await session.execute(
++                    select(func.count(ChatMessage.id)).where(ChatMessage.chat_id == chat_id)
++                )
++            ).scalar_one()
++            assert msg_count == 0
++
++        assert (await w_svc.get_wallet_balance(u1.id)).purchased_coins == 3
++        assert (await w_svc.get_wallet_balance(u2.id)).purchased_coins == 3
++    finally:
++        await db.close()
++
++
++@pytest.mark.asyncio
++async def test_sibling_expired_suspension_reconciliation_not_rolled_back_on_error(
++    migrated_postgres_db: tuple[str, Settings],
++) -> None:
++    """Audit siblings: expired suspension reconciliation persists on domain errors."""
++    from src.app.modules.admin.models import AdminUser
++
++    _, settings = migrated_postgres_db
++    db = DatabaseManager(settings)
++    await db.initialize()
++
++    try:
++        admin_user = await _seed_user(db, settings, 974001, name="ادمین", gender="MALE")
++        u_restore = await _seed_user(db, settings, 974002, name="تعلیق منقضی ۱", gender="FEMALE")
++        u_match = await _seed_user(db, settings, 974003, name="تعلیق منقضی ۲", gender="MALE")
++        u_req = await _seed_user(db, settings, 974004, name="درخواست دهنده", gender="FEMALE")
++
++        past = now_utc() - timedelta(hours=2)
++        future = now_utc() + timedelta(hours=12)
++        async with db.session() as session:
++            session.add(
++                AdminUser(
++                    user_id=admin_user.id,
++                    role="SUPER_ADMIN",
++                    is_active=True,
++                )
++            )
++            db_r = (await session.execute(select(User).where(User.id == u_restore.id))).scalar_one()
++            db_r.status = "SUSPENDED"
++            db_r.suspended_until = past
++            db_r.suspension_reason = "Expired"
++
++            db_m = (await session.execute(select(User).where(User.id == u_match.id))).scalar_one()
++            db_m.status = "SUSPENDED"
++            db_m.suspended_until = past
++            db_m.suspension_reason = "Expired"
++            session.add(
++                ModerationAction(
++                    user_id=u_match.id,
++                    action_type="CHAT_RESTRICTION",
++                    moderator_id=admin_user.id,
++                    reason="Chat restricted",
++                    expires_at=future,
++                    created_at=now_utc(),
++                )
++            )
++
++            # Expired direct request + live pending direct request on u_req -> u_restore
++            session.add(
++                DirectRequest(
++                    requester_id=u_req.id,
++                    target_id=u_restore.id,
++                    status="PENDING",
++                    expires_at=now_utc() + timedelta(hours=20),
++                )
++            )
++
++        # 1. AdminService.restore_user_access reconciles suspension before AdminConflictError
++        admin_svc = AdminService(db, settings)
++        with pytest.raises(AdminConflictError):
++            await admin_svc.restore_user_access(
++                admin_user.telegram_user_id,
++                target_public_id=u_restore.public_id,
++                reason="Check restore",
++            )
++
++        async with db.session() as session:
++            refreshed_r = (
++                await session.execute(select(User).where(User.id == u_restore.id))
++            ).scalar_one()
++            assert refreshed_r.status == "ACTIVE"
++            assert refreshed_r.suspended_until is None
++
++        # 2. RandomMatchService reconciles suspension before PermissionError on CHAT_RESTRICTION
++        matcher = RandomMatchService(db, redis_manager=None)
++        with pytest.raises(PermissionError, match="محدود"):
++            await matcher.enter_queue_and_find_match(u_match.id)
++
++        async with db.session() as session:
++            refreshed_m = (
++                await session.execute(select(User).where(User.id == u_match.id))
++            ).scalar_one()
++            assert refreshed_m.status == "ACTIVE"
++            assert refreshed_m.suspended_until is None
++
++        # 3. DirectRequestService reconciles target suspension before duplicate ValueError
++        async with db.session() as session:
++            db_r2 = (
++                await session.execute(select(User).where(User.id == u_restore.id))
++            ).scalar_one()
++            db_r2.status = "SUSPENDED"
++            db_r2.suspended_until = past
++            db_r2.suspension_reason = "Expired again"
++
++        dr_svc = DirectRequestService(db)
++        with pytest.raises(ValueError, match="قبلاً"):
++            await dr_svc.send_direct_request(u_req.id, u_restore.public_id)
++
++        async with db.session() as session:
++            refreshed_r2 = (
++                await session.execute(select(User).where(User.id == u_restore.id))
++            ).scalar_one()
++            assert refreshed_r2.status == "ACTIVE"
++            assert refreshed_r2.suspended_until is None
++    finally:
++        await db.close()
+diff --git a/tests/unit/test_main_exit_codes.py b/tests/unit/test_main_exit_codes.py
+new file mode 100644
+index 0000000..cc5465b
+--- /dev/null
++++ b/tests/unit/test_main_exit_codes.py
+@@ -0,0 +1,350 @@
++"""Subprocess and unit regression tests for F-01 process exit codes and signal handling."""
++
++from __future__ import annotations
++
++import asyncio
++import os
++import signal
++import socket
++import subprocess
++import sys
++import textwrap
++import time
++from contextlib import asynccontextmanager
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
++from aiogram.methods import GetMe
++
++from src.app.config.settings import Settings
++from src.app.infrastructure.telegram.polling_lock import PollingConflictError
++
++PROJECT_ROOT = Path(__file__).resolve().parents[2]
++
++
++def _unused_tcp_port() -> int:
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind(("127.0.0.1", 0))
++        return int(sock.getsockname()[1])
++
++
++def _clean_env(**overrides: str) -> dict[str, str]:
++    env = {
++        "PATH": os.environ.get("PATH", ""),
++        "PYTHONPATH": str(PROJECT_ROOT),
++        "APP_ENV": "test",
++        "BOT_TOKEN": "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ_TEST_TOKEN",
++        "POSTGRES_HOST": "127.0.0.1",
++        "POSTGRES_PORT": "5432",
++        "POSTGRES_USER": "postgres",
++        "POSTGRES_PASSWORD": "test_postgres_password",
++        "POSTGRES_DB": "matching_bot",
++        "REDIS_HOST": "127.0.0.1",
++        "REDIS_PORT": "6379",
++        "REDIS_PASSWORD": "test_redis_pass",
++        "LOG_FORMAT": "console",
++    }
++    env.update(overrides)
++    return env
++
++
++def test_subprocess_config_validation_error_exits_code_1(tmp_path: Path) -> None:
++    """Invalid/missing configuration must terminate the process with exit code 1."""
++    proc = subprocess.run(
++        [sys.executable, "-m", "src.app.main"],
++        cwd=str(tmp_path),
++        env=_clean_env(BOT_TOKEN="invalid-token-format"),
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 1
++    assert "Configuration error" in proc.stderr
++
++
++def test_subprocess_missing_bot_token_exits_code_1(tmp_path: Path) -> None:
++    """Missing required BOT_TOKEN must terminate the process with exit code 1."""
++    env = _clean_env()
++    env.pop("BOT_TOKEN")
++    proc = subprocess.run(
++        [sys.executable, "-m", "src.app.main"],
++        cwd=str(tmp_path),
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 1
++    assert "Configuration error" in proc.stderr
++
++
++def test_subprocess_staging_weak_secrets_exits_code_1(tmp_path: Path) -> None:
++    """Staging configuration policy violations must terminate with exit code 1."""
++    proc = subprocess.run(
++        [sys.executable, "-m", "src.app.main"],
++        cwd=str(tmp_path),
++        env=_clean_env(APP_ENV="staging", POSTGRES_PASSWORD="postgres"),
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 1
++    assert "Configuration error" in proc.stderr
++
++
++def test_subprocess_unreachable_postgres_exits_code_2(tmp_path: Path) -> None:
++    """Startup infrastructure failure (PostgreSQL unreachable) must exit with code 2."""
++    dead_port = _unused_tcp_port()
++    proc = subprocess.run(
++        [sys.executable, "-m", "src.app.main"],
++        cwd=str(tmp_path),
++        env=_clean_env(POSTGRES_PORT=str(dead_port)),
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 2
++
++
++def test_subprocess_migration_mismatch_exits_code_2(tmp_path: Path) -> None:
++    """Startup readiness failure (database migrations not current) must exit with code 2."""
++    script = textwrap.dedent(
++        """
++        from unittest.mock import AsyncMock, MagicMock, patch
++        from src.app.main import main
++
++        mock_db = MagicMock()
++        mock_db.initialize = AsyncMock()
++        mock_db.validate_connection = AsyncMock(return_value=True)
++        mock_db.close = AsyncMock()
++
++        with (
++            patch("src.app.infrastructure.lifecycle.get_database_manager", return_value=mock_db),
++            patch(
++                "src.app.infrastructure.lifecycle.assert_database_migrations_current",
++                new=AsyncMock(side_effect=RuntimeError("Database migration mismatch")),
++            ),
++        ):
++            main()
++        """
++    )
++    proc = subprocess.run(
++        [sys.executable, "-c", script],
++        cwd=str(tmp_path),
++        env=_clean_env(REQUIRE_MIGRATIONS_CURRENT="true"),
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 2
++
++
++def test_subprocess_polling_conflict_exits_code_2(tmp_path: Path) -> None:
++    """Duplicate polling lock acquisition failure must terminate with exit code 2."""
++    script = textwrap.dedent(
++        """
++        from contextlib import asynccontextmanager
++        from unittest.mock import AsyncMock, MagicMock, patch
++        from src.app.main import main
++
++        mock_ctx = MagicMock()
++        mock_ctx.bot = MagicMock()
++        mock_ctx.dispatcher = MagicMock()
++        mock_ctx.redis_manager = MagicMock()
++        mock_ctx.redis_manager.client = MagicMock()
++        mock_ctx.redis_manager.client.set = AsyncMock(return_value=False)
++
++        @asynccontextmanager
++        async def _fake_lifespan(_settings):
++            yield mock_ctx
++
++        with patch("src.app.main.application_lifespan", side_effect=_fake_lifespan):
++            main()
++        """
++    )
++    proc = subprocess.run(
++        [sys.executable, "-c", script],
++        cwd=str(tmp_path),
++        env=_clean_env(),
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    assert proc.returncode == 2
++
++
++@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
++def test_subprocess_graceful_signal_shutdown_exits_code_0(
++    tmp_path: Path, sig: signal.Signals
++) -> None:
++    """Graceful SIGTERM and SIGINT during polling must terminate with exit code 0."""
++    ready_file = tmp_path / "polling_ready.flag"
++    script = textwrap.dedent(
++        f"""
++        import asyncio
++        from contextlib import asynccontextmanager
++        from pathlib import Path
++        from unittest.mock import AsyncMock, MagicMock, patch
++        from src.app.main import main
++
++        stopped = asyncio.Event()
++
++        async def _fake_start_polling(*_args, **_kwargs):
++            Path({str(ready_file)!r}).write_text("ready", encoding="utf-8")
++            await stopped.wait()
++
++        async def _fake_stop_polling():
++            stopped.set()
++
++        mock_ctx = MagicMock()
++        mock_ctx.bot = MagicMock()
++        mock_ctx.dispatcher = MagicMock()
++        mock_ctx.dispatcher.resolve_used_update_types.return_value = ["message"]
++        mock_ctx.dispatcher.start_polling = AsyncMock(side_effect=_fake_start_polling)
++        mock_ctx.dispatcher.stop_polling = AsyncMock(side_effect=_fake_stop_polling)
++        mock_ctx.redis_manager = MagicMock()
++        mock_ctx.redis_manager.client = MagicMock()
++        mock_ctx.redis_manager.client.set = AsyncMock(return_value=True)
++        mock_ctx.redis_manager.client.eval = AsyncMock(return_value=1)
++
++        @asynccontextmanager
++        async def _fake_lifespan(_settings):
++            yield mock_ctx
++
++        with patch("src.app.main.application_lifespan", side_effect=_fake_lifespan):
++            main()
++        """
++    )
++    proc = subprocess.Popen(
++        [sys.executable, "-c", script],
++        cwd=str(tmp_path),
++        env=_clean_env(),
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    try:
++        deadline = time.monotonic() + 10.0
++        while time.monotonic() < deadline and not ready_file.exists():
++            if proc.poll() is not None:
++                out, err = proc.communicate(timeout=2)
++                pytest.fail(f"Process exited prematurely ({proc.returncode}): {out}\n{err}")
++            time.sleep(0.05)
++
++        assert ready_file.exists(), "Timed out waiting for mock polling startup"
++        proc.send_signal(sig)
++        out, err = proc.communicate(timeout=10)
++        assert proc.returncode == 0, (
++            f"Unexpected exit {proc.returncode} on {sig.name}: {out}\n{err}"
++        )
++    finally:
++        if proc.poll() is None:
++            proc.kill()
++            proc.wait(timeout=5)
++
++
++def test_main_does_not_swallow_system_exit(test_settings: Settings) -> None:
++    """SystemExit raised inside run_app() or application_lifespan() must propagate intact."""
++    from src.app.main import main
++
++    @asynccontextmanager
++    async def _lifespan_system_exit(_settings: Settings):
++        raise SystemExit(2)
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_system_exit),
++        pytest.raises(SystemExit) as exc_info,
++    ):
++        main()
++    assert exc_info.value.code == 2
++
++
++def test_main_unauthorized_token_and_telegram_network_error_exit_codes(
++    test_settings: Settings,
++) -> None:
++    """TelegramUnauthorizedError exits 1; TelegramNetworkError / PollingConflictError exit 2."""
++    from src.app.main import main
++
++    @asynccontextmanager
++    async def _lifespan_unauth(_settings: Settings):
++        raise TelegramUnauthorizedError(method=GetMe(), message="Unauthorized")
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_unauth),
++        pytest.raises(SystemExit) as exc_unauth,
++    ):
++        main()
++    assert exc_unauth.value.code == 1
++
++    @asynccontextmanager
++    async def _lifespan_tg_net(_settings: Settings):
++        raise TelegramNetworkError(method=GetMe(), message="Connection reset")
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_tg_net),
++        pytest.raises(SystemExit) as exc_net,
++    ):
++        main()
++    assert exc_net.value.code == 2
++
++    @asynccontextmanager
++    async def _lifespan_conflict(_settings: Settings):
++        raise PollingConflictError("duplicate instance")
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_conflict),
++        pytest.raises(SystemExit) as exc_conflict,
++    ):
++        main()
++    assert exc_conflict.value.code == 2
++
++
++def test_main_preserves_keyboard_interrupt_and_cancelled_error_graceful_exit(
++    test_settings: Settings,
++) -> None:
++    """KeyboardInterrupt and asyncio.CancelledError shutdown cleanly without non-zero exit."""
++    from src.app.main import main
++
++    @asynccontextmanager
++    async def _lifespan_kb(_settings: Settings):
++        raise KeyboardInterrupt()
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_kb),
++    ):
++        main()
++
++    @asynccontextmanager
++    async def _lifespan_cancel(_settings: Settings):
++        raise asyncio.CancelledError()
++        yield  # pragma: no cover
++
++    with (
++        patch("src.app.main.get_settings", return_value=test_settings),
++        patch("src.app.main.configure_logging"),
++        patch("src.app.main.application_lifespan", side_effect=_lifespan_cancel),
++    ):
++        main()
